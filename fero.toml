@@ -5,5 +5,5 @@ description = "Zero-dependency Unicode display width, UAX #29 grapheme segmentat
 license = "MIT"
 repository = "https://github.com/fero-crates/unicode"
 authors = ["Fero Contributors"]
-categories = ["text-processing", "internationalization"]
+categories = ["text-processing", "algorithms"]
 keywords = ["unicode", "width", "grapheme", "linebreak", "tui"]
