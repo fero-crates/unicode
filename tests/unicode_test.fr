@@ -1,0 +1,543 @@
+use unicode::{
+    grapheme::{
+        grapheme_indices, graphemes, is_grapheme_boundary, next_grapheme_boundary,
+        prev_grapheme_boundary,
+    },
+    linebreak::{BreakKind, linebreaks},
+    width::{char_width, char_width_cjk, str_width, str_width_cjk},
+};
+
+// =========================================================================
+// width tests
+// =========================================================================
+
+#[test]
+fn char_width_ascii_and_controls() {
+    for b in 0u8..=0x1F {
+        assert_eq!(char_width(b as char), None);
+        assert_eq!(char_width_cjk(b as char), None);
+    }
+    for b in 0x20u8..=0x7E {
+        assert_eq!(char_width(b as char), Some(1));
+        assert_eq!(char_width_cjk(b as char), Some(1));
+    }
+    assert_eq!(char_width('\x7F'), None);
+    assert_eq!(char_width_cjk('\x7F'), None);
+    for cp in 0x80u32..=0x9F {
+        let c = char::from_u32(cp).unwrap();
+        assert_eq!(char_width(c), None);
+        assert_eq!(char_width_cjk(c), None);
+    }
+}
+
+#[test]
+fn char_width_zero_wide_and_cjk_ambiguous() {
+    // Zero-width: combining marks, format chars, variation selectors
+    assert_eq!(char_width('\u{0300}'), Some(0));
+    assert_eq!(char_width('\u{0301}'), Some(0));
+    assert_eq!(char_width_cjk('\u{0301}'), Some(0)); // combining mark stays 0 in CJK mode!
+    assert_eq!(char_width('\u{200B}'), Some(0)); // ZWSP
+    assert_eq!(char_width('\u{200C}'), Some(0)); // ZWNJ
+    assert_eq!(char_width('\u{200D}'), Some(0)); // ZWJ
+    assert_eq!(char_width('\u{FE0F}'), Some(0)); // VS16
+    assert_eq!(char_width('\u{FE0E}'), Some(0)); // VS15
+    assert_eq!(char_width('\u{FEFF}'), Some(0)); // BOM / WJ
+    assert_eq!(char_width('\u{00AD}'), Some(0)); // soft hyphen (Cf)
+
+    // Wide & fullwidth (Chinese, Japanese, Korean, fullwidth ASCII, Emoji)
+    assert_eq!(char_width('中'), Some(2));
+    assert_eq!(char_width('文'), Some(2));
+    assert_eq!(char_width('あ'), Some(2));
+    assert_eq!(char_width('カ'), Some(2));
+    assert_eq!(char_width('한'), Some(2));
+    assert_eq!(char_width('글'), Some(2));
+    assert_eq!(char_width('Ａ'), Some(2));
+    assert_eq!(char_width('！'), Some(2));
+    assert_eq!(char_width('😀'), Some(2));
+    assert_eq!(char_width('🚀'), Some(2));
+    assert_eq!(char_width('✅'), Some(2));
+    assert_eq!(char_width('⚡'), Some(2));
+
+    // Halfwidth katakana is narrow (1)
+    assert_eq!(char_width('ｱ'), Some(1));
+
+    // East Asian Ambiguous: 1 normally, 2 in CJK mode
+    assert_eq!(char_width('α'), Some(1));
+    assert_eq!(char_width_cjk('α'), Some(2));
+    assert_eq!(char_width('─'), Some(1));
+    assert_eq!(char_width_cjk('─'), Some(2));
+    assert_eq!(char_width('★'), Some(1));
+    assert_eq!(char_width_cjk('★'), Some(2));
+    assert_eq!(char_width('“'), Some(1));
+    assert_eq!(char_width_cjk('“'), Some(2));
+}
+
+#[test]
+fn str_width_ascii_cjk_and_combining() {
+    assert_eq!(str_width(""), 0);
+    assert_eq!(str_width("hello, world!"), 13);
+    assert_eq!(str_width("a\tb\nc\r\nd"), 4);
+    assert_eq!(str_width("你好世界"), 8);
+    assert_eq!(str_width("こんにちは"), 10);
+    assert_eq!(str_width("안녕하세요"), 10);
+    assert_eq!(str_width("Hello, 世界!"), 12);
+
+    // Combining accents after ASCII and non-ASCII
+    assert_eq!(str_width("e\u{0301}"), 1);
+    assert_eq!(str_width("cafe\u{0301}"), 4);
+    assert_eq!(str_width("a\u{0300}\u{0301}\u{0302}"), 1);
+    assert_eq!(str_width("中\u{0301}"), 2);
+    assert_eq!(str_width("hello cafe\u{0301} 世界"), 15);
+
+    // Hangul Jamo decomposed syllable (L + V + T = 1 wide syllable)
+    assert_eq!(str_width("\u{1100}\u{1161}\u{11A8}"), 2);
+    assert_eq!(str_width("\u{1100}\u{1100}\u{1161}"), 2);
+}
+
+#[test]
+fn str_width_emoji_zwj_flags_vs_and_skin_tones() {
+    // ZWJ family & professions & rainbow flag
+    assert_eq!(str_width("👨‍👩‍👧‍👦"), 2);
+    assert_eq!(str_width("👩‍💻"), 2);
+    assert_eq!(str_width("🏳\u{FE0F}\u{200D}🌈"), 2);
+    assert_eq!(str_width("❤\u{FE0F}\u{200D}🔥"), 2);
+
+    // Regional Indicator flags
+    assert_eq!(str_width("🇨🇳"), 2);
+    assert_eq!(str_width("🇺🇸🇯🇵"), 4);
+
+    // Variation selectors: FE0F -> emoji (2), FE0E -> text (1)
+    assert_eq!(str_width("❤"), 1);
+    assert_eq!(str_width("❤\u{FE0F}"), 2);
+    assert_eq!(str_width("☀"), 1);
+    assert_eq!(str_width("☀\u{FE0F}"), 2);
+    assert_eq!(str_width("⚠\u{FE0F}"), 2);
+    assert_eq!(str_width("⚡"), 2);
+    assert_eq!(str_width("⚡\u{FE0E}"), 1);
+    assert_eq!(str_width("😀\u{FE0E}"), 1);
+    assert_eq!(str_width("©\u{FE0F}"), 2);
+
+    // Keycap emoji sequences
+    assert_eq!(str_width("1\u{FE0F}\u{20E3}"), 2);
+    assert_eq!(str_width("#\u{FE0F}\u{20E3}"), 2);
+
+    // Skin tone modifiers: width 0 when following emoji
+    assert_eq!(str_width("👋🏽"), 2);
+    assert_eq!(str_width("👍🏻"), 2);
+    assert_eq!(str_width("☝🏽"), 2);
+    assert_eq!(str_width("👩🏽\u{200D}💻"), 2);
+    // Standalone skin tone modifier has width 2
+    assert_eq!(char_width('🏽'), Some(2));
+    assert_eq!(str_width("🏽"), 2);
+
+    // CJK ambiguous mode
+    assert_eq!(str_width("┌──┐"), 4);
+    assert_eq!(str_width_cjk("┌──┐"), 8);
+    assert_eq!(str_width_cjk("α\u{0301}β"), 4);
+}
+
+// =========================================================================
+// grapheme tests
+// =========================================================================
+
+#[test]
+fn graphemes_ascii_and_crlf() {
+    let empty: Vec<&str> = graphemes("").collect();
+    assert!(empty.is_empty());
+
+    let ascii: Vec<&str> = graphemes("abc").collect();
+    assert_eq!(ascii, vec!["a", "b", "c"]);
+
+    let crlf: Vec<&str> = graphemes("a\r\nb\nc\rd\r\n").collect();
+    assert_eq!(crlf, vec!["a", "\r\n", "b", "\n", "c", "\r", "d", "\r\n"]);
+
+    // Verify reverse iteration matches forward iteration
+    let rev: Vec<&str> = graphemes("a\r\nb\nc\rd\r\n").rev().collect();
+    assert_eq!(rev, vec!["\r\n", "d", "\r", "c", "\n", "b", "\r\n", "a"]);
+}
+
+#[test]
+fn graphemes_combining_hangul_and_indic() {
+    // Combining marks
+    let comb: Vec<&str> = graphemes("e\u{0301}a\u{0300}\u{0323}x").collect();
+    assert_eq!(comb, vec!["e\u{0301}", "a\u{0300}\u{0323}", "x"]);
+
+    // Hangul Jamo L + V + T, L + L + V + T, LV + T, LVT + T
+    let hangul_jamo = "\u{1100}\u{1161}\u{11A8}\u{1100}\u{1161}";
+    let hj: Vec<&str> = graphemes(hangul_jamo).collect();
+    assert_eq!(hj, vec!["\u{1100}\u{1161}\u{11A8}", "\u{1100}\u{1161}"]);
+
+    // Precomposed Hangul LV ('가' U+AC00) + T ('ᆨ' U+11A8)
+    let lv_t: Vec<&str> = graphemes("가\u{11A8}각").collect();
+    assert_eq!(lv_t, vec!["가\u{11A8}", "각"]);
+
+    // Indic Conjunct Break (GB9c): Devanagari क्ष = क + ् + ष
+    let indic = "क्ष"; // U+0915 U+094D U+0937
+    let ind_clusters: Vec<&str> = graphemes(indic).collect();
+    assert_eq!(ind_clusters, vec!["क्ष"]);
+    assert_eq!(graphemes("क\u{094D}\u{200D}ष").collect::<Vec<&str>>(), vec!["क\u{094D}\u{200D}ष"]);
+
+    // SpacingMark (GB9a): Devanagari क + ा (U+093E)
+    assert_eq!(graphemes("का").collect::<Vec<&str>>(), vec!["का"]);
+
+    // Prepend (GB9b): Arabic number sign U+0600 + '1'
+    assert_eq!(graphemes("\u{0600}1a").collect::<Vec<&str>>(), vec!["\u{0600}1", "a"]);
+}
+
+#[test]
+fn graphemes_emoji_zwj_and_flags() {
+    let s = "👨‍👩‍👧‍👦🇨🇳🇺🇸👋🏽🏳\u{FE0F}\u{200D}🌈";
+    let forward: Vec<&str> = graphemes(s).collect();
+    assert_eq!(
+        forward,
+        vec!["👨‍👩‍👧‍👦", "🇨🇳", "🇺🇸", "👋🏽", "🏳\u{FE0F}\u{200D}🌈"]
+    );
+
+    let mut backward: Vec<&str> = graphemes(s).rev().collect();
+    backward.reverse();
+    assert_eq!(backward, forward);
+
+    // Odd count of Regional Indicators: 3 RIs -> pair + single
+    let three_ri: Vec<&str> = graphemes("🇨🇳🇺").collect();
+    assert_eq!(three_ri, vec!["🇨🇳", "🇺"]);
+    let mut three_ri_rev: Vec<&str> = graphemes("🇨🇳🇺").rev().collect();
+    three_ri_rev.reverse();
+    assert_eq!(three_ri_rev, three_ri);
+
+    // Non-emoji ZWJ does NOT join across ZWJ to an emoji
+    let non_emoji_zwj: Vec<&str> = graphemes("a\u{200D}😀").collect();
+    assert_eq!(non_emoji_zwj, vec!["a\u{200D}", "😀"]);
+}
+
+#[test]
+fn grapheme_indices_and_boundary_helpers() {
+    let s = "hi\r\ne\u{0301}🇨🇳!";
+    let idx_fwd: Vec<(usize, &str)> = grapheme_indices(s).collect();
+    assert_eq!(
+        idx_fwd,
+        vec![
+            (0, "h"),
+            (1, "i"),
+            (2, "\r\n"),
+            (4, "e\u{0301}"),
+            (7, "🇨🇳"),
+            (15, "!"),
+        ]
+    );
+
+    let mut idx_rev: Vec<(usize, &str)> = grapheme_indices(s).rev().collect();
+    idx_rev.reverse();
+    assert_eq!(idx_rev, idx_fwd);
+
+    // Check is_grapheme_boundary at every byte offset 0..=s.len()+1
+    let expected_boundaries = [0usize, 1, 2, 4, 7, 15, 16];
+    for b in 0..=s.len() + 1 {
+        let expect = expected_boundaries.contains(&b);
+        assert_eq!(
+            is_grapheme_boundary(s, b),
+            expect,
+            "byte_idx={} mismatch",
+            b
+        );
+    }
+
+    // Walk forward with next_grapheme_boundary
+    let mut cur = 0;
+    let mut walked = vec![0usize];
+    while let Some(next) = next_grapheme_boundary(s, cur) {
+        walked.push(next);
+        cur = next;
+    }
+    assert_eq!(walked, expected_boundaries.to_vec());
+
+    // Walk backward with prev_grapheme_boundary
+    let mut back = s.len();
+    let mut walked_back = vec![back];
+    while let Some(prev) = prev_grapheme_boundary(s, back) {
+        walked_back.push(prev);
+        back = prev;
+    }
+    walked_back.reverse();
+    assert_eq!(walked_back, expected_boundaries.to_vec());
+
+    // Mid-cluster random access on flags
+    assert_eq!(next_grapheme_boundary("🇺🇸🇨🇳", 4), Some(8));
+    assert_eq!(prev_grapheme_boundary("🇺🇸🇨🇳", 12), Some(8));
+}
+
+// =========================================================================
+// linebreak tests
+// =========================================================================
+
+fn split_by_breaks(s: &str) -> Vec<(&str, BreakKind)> {
+    let mut out = Vec::new();
+    let mut prev = 0;
+    for (idx, kind) in linebreaks(s) {
+        out.push((&s[prev..idx], kind));
+        prev = idx;
+    }
+    out
+}
+
+#[test]
+fn linebreak_empty_and_mandatory_breaks() {
+    assert!(linebreaks("").next().is_none());
+
+    assert_eq!(
+        split_by_breaks("a\nb"),
+        vec![("a\n", BreakKind::Mandatory), ("b", BreakKind::Mandatory)]
+    );
+    assert_eq!(
+        split_by_breaks("a\r\nb"),
+        vec![("a\r\n", BreakKind::Mandatory), ("b", BreakKind::Mandatory)]
+    );
+    assert_eq!(
+        split_by_breaks("a\rb"),
+        vec![("a\r", BreakKind::Mandatory), ("b", BreakKind::Mandatory)]
+    );
+    assert_eq!(
+        split_by_breaks("a\n"),
+        vec![("a\n", BreakKind::Mandatory)]
+    );
+    assert_eq!(
+        split_by_breaks("a\r\n"),
+        vec![("a\r\n", BreakKind::Mandatory)]
+    );
+
+    // Unicode mandatory breaks: NEL (U+0085), LS (U+2028), PS (U+2029)
+    let uni = "a\u{0085}b\u{2028}c\u{2029}d";
+    assert_eq!(
+        split_by_breaks(uni),
+        vec![
+            ("a\u{0085}", BreakKind::Mandatory),
+            ("b\u{2028}", BreakKind::Mandatory),
+            ("c\u{2029}", BreakKind::Mandatory),
+            ("d", BreakKind::Mandatory),
+        ]
+    );
+}
+
+#[test]
+fn linebreak_ascii_spaces_tabs_hyphens_and_brackets() {
+    assert_eq!(
+        split_by_breaks("hello world"),
+        vec![
+            ("hello ", BreakKind::Allowed),
+            ("world", BreakKind::Mandatory),
+        ]
+    );
+    assert_eq!(
+        split_by_breaks("hello   world"),
+        vec![
+            ("hello   ", BreakKind::Allowed),
+            ("world", BreakKind::Mandatory),
+        ]
+    );
+    assert_eq!(
+        split_by_breaks("a\tb"),
+        vec![("a\t", BreakKind::Allowed), ("b", BreakKind::Mandatory)]
+    );
+    assert_eq!(
+        split_by_breaks("well-known"),
+        vec![
+            ("well-", BreakKind::Allowed),
+            ("known", BreakKind::Mandatory),
+        ]
+    );
+    // Unary negative number stays together
+    assert_eq!(
+        split_by_breaks("value -42"),
+        vec![
+            ("value ", BreakKind::Allowed),
+            ("-42", BreakKind::Mandatory),
+        ]
+    );
+    // Brackets and quotes
+    assert_eq!(
+        split_by_breaks("(hello) \"world\" don't"),
+        vec![
+            ("(hello) ", BreakKind::Allowed),
+            ("\"world\" ", BreakKind::Allowed),
+            ("don't", BreakKind::Mandatory),
+        ]
+    );
+    // Space after opening paren does not break
+    assert_eq!(
+        split_by_breaks("( hello)"),
+        vec![("( hello)", BreakKind::Mandatory)]
+    );
+}
+
+#[test]
+fn linebreak_non_breaking_and_numbers_and_code() {
+    // Non-breaking spaces and word joiner / BOM
+    assert_eq!(
+        split_by_breaks("a\u{00A0}b"),
+        vec![("a\u{00A0}b", BreakKind::Mandatory)]
+    );
+    assert_eq!(
+        split_by_breaks("a\u{202F}b"),
+        vec![("a\u{202F}b", BreakKind::Mandatory)]
+    );
+    assert_eq!(
+        split_by_breaks("a\u{FEFF}b"),
+        vec![("a\u{FEFF}b", BreakKind::Mandatory)]
+    );
+    assert_eq!(
+        split_by_breaks("a\u{2060}b"),
+        vec![("a\u{2060}b", BreakKind::Mandatory)]
+    );
+
+    // Numeric sequences
+    assert_eq!(
+        split_by_breaks("price $1,234.56 (50%)"),
+        vec![
+            ("price ", BreakKind::Allowed),
+            ("$1,234.56 ", BreakKind::Allowed),
+            ("(50%)", BreakKind::Mandatory),
+        ]
+    );
+
+    // Identifiers and paths/URLs never break mid-word
+    assert_eq!(
+        split_by_breaks("std::io::Result"),
+        vec![("std::io::Result", BreakKind::Mandatory)]
+    );
+    assert_eq!(
+        split_by_breaks("my_long_identifier_123"),
+        vec![("my_long_identifier_123", BreakKind::Mandatory)]
+    );
+    assert_eq!(
+        split_by_breaks("func(arg1, arg2)"),
+        vec![
+            ("func(arg1, ", BreakKind::Allowed),
+            ("arg2)", BreakKind::Mandatory),
+        ]
+    );
+    assert_eq!(
+        split_by_breaks("https://example.com/docs/index.html"),
+        vec![
+            ("https://", BreakKind::Allowed),
+            ("example.com/", BreakKind::Allowed),
+            ("docs/", BreakKind::Allowed),
+            ("index.html", BreakKind::Mandatory),
+        ]
+    );
+}
+
+#[test]
+fn linebreak_cjk_kana_punctuation_and_mixed() {
+    // Pure CJK: allowed between every ideograph
+    assert_eq!(
+        split_by_breaks("你好世界"),
+        vec![
+            ("你", BreakKind::Allowed),
+            ("好", BreakKind::Allowed),
+            ("世", BreakKind::Allowed),
+            ("界", BreakKind::Mandatory),
+        ]
+    );
+
+    // CJK punctuation: never break before closing/sentence punct, never after opening punct
+    assert_eq!(
+        split_by_breaks("你好，世界！"),
+        vec![
+            ("你", BreakKind::Allowed),
+            ("好，", BreakKind::Allowed),
+            ("世", BreakKind::Allowed),
+            ("界！", BreakKind::Mandatory),
+        ]
+    );
+    assert_eq!(
+        split_by_breaks("（你好）「世界」《测试》、完了。"),
+        vec![
+            ("（你", BreakKind::Allowed),
+            ("好）", BreakKind::Allowed),
+            ("「世", BreakKind::Allowed),
+            ("界」", BreakKind::Allowed),
+            ("《测", BreakKind::Allowed),
+            ("试》、", BreakKind::Allowed),
+            ("完", BreakKind::Allowed),
+            ("了。", BreakKind::Mandatory),
+        ]
+    );
+
+    // Japanese Kana with small kana (NS) that must not start a line
+    assert_eq!(
+        split_by_breaks("ちょっとー"),
+        vec![
+            ("ちょっ", BreakKind::Allowed),
+            ("とー", BreakKind::Mandatory),
+        ]
+    );
+
+    // Mixed English + Chinese + code
+    assert_eq!(
+        split_by_breaks("使用foo_bar函数处理1,234.56元！"),
+        vec![
+            ("使", BreakKind::Allowed),
+            ("用", BreakKind::Allowed),
+            ("foo_bar", BreakKind::Allowed),
+            ("函", BreakKind::Allowed),
+            ("数", BreakKind::Allowed),
+            ("处", BreakKind::Allowed),
+            ("理", BreakKind::Allowed),
+            ("1,234.56", BreakKind::Allowed),
+            ("元！", BreakKind::Mandatory),
+        ]
+    );
+
+    // Emoji clusters stay intact across ZWJ and flags
+    assert_eq!(
+        split_by_breaks("👨‍👩‍👧‍👦🇨🇳你好"),
+        vec![
+            ("👨‍👩‍👧‍👦", BreakKind::Allowed),
+            ("🇨🇳", BreakKind::Allowed),
+            ("你", BreakKind::Allowed),
+            ("好", BreakKind::Mandatory),
+        ]
+    );
+}
+
+
+#[test]
+fn graphemes_double_ended_interleaved_and_tag_flag() {
+    let england = "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+    assert_eq!(graphemes(england).collect::<Vec<&str>>(), vec![england]);
+    assert_eq!(str_width(england), 2);
+
+    let mut it = graphemes("a\r\ne\u{0301}🇨🇳b");
+    assert_eq!(it.next(), Some("a"));
+    assert_eq!(it.next_back(), Some("b"));
+    assert_eq!(it.next(), Some("\r\n"));
+    assert_eq!(it.next_back(), Some("🇨🇳"));
+    assert_eq!(it.next(), Some("e\u{0301}"));
+    assert_eq!(it.next(), None);
+    assert_eq!(it.next_back(), None);
+}
+
+#[test]
+fn linebreak_trailing_spaces_empty_lines_and_hangul() {
+    assert_eq!(
+        split_by_breaks("\n\n"),
+        vec![("\n", BreakKind::Mandatory), ("\n", BreakKind::Mandatory)]
+    );
+    assert_eq!(
+        split_by_breaks("a b "),
+        vec![("a ", BreakKind::Allowed), ("b ", BreakKind::Mandatory)]
+    );
+    assert_eq!(
+        split_by_breaks("“你好”"),
+        vec![("“你", BreakKind::Allowed), ("好”", BreakKind::Mandatory)]
+    );
+    // Decomposed Hangul Jamo stays intact as a syllable
+    assert_eq!(
+        split_by_breaks("\u{1100}\u{1161}\u{11A8}\u{1100}\u{1161}"),
+        vec![
+            ("\u{1100}\u{1161}\u{11A8}", BreakKind::Allowed),
+            ("\u{1100}\u{1161}", BreakKind::Mandatory),
+        ]
+    );
+    // C1 control characters contribute 0 to str_width
+    assert_eq!(str_width("a\u{0085}b\u{009B}c"), 3);
+}

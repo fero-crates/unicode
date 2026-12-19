@@ -1,0 +1,41 @@
+//! Zero-dependency Unicode text utilities for editors, TUI cell grids, and
+//! terminal emulators.
+//!
+//! `unicode` provides three table-driven modules backed by compact Unicode
+//! 16.0.0 lookup tables with ASCII fast paths:
+//!
+//! - [`width`]: monospace display column width for individual characters and
+//!   grapheme-aware strings (including CJK ambiguous-wide mode, ZWJ emoji
+//!   sequences, regional-indicator flags, variation selectors, and skin-tone
+//!   modifiers).
+//! - [`grapheme`]: UAX #29 Extended Grapheme Cluster segmentation with forward,
+//!   reverse, and random-access boundary helpers.
+//! - [`linebreak`]: UAX #14 line breaking for editor soft-wrapping across mixed
+//!   Latin, CJK, punctuation, numeric, and code text.
+//!
+//! # Quick Start
+//!
+//! ```
+//! use unicode::{
+//!     grapheme::graphemes,
+//!     linebreak::{BreakKind, linebreaks},
+//!     width::str_width,
+//! };
+//!
+//! assert_eq!(str_width("Hello, 世界! 👨‍👩‍👧‍👦"), 15);
+//!
+//! let clusters: Vec<&str> = graphemes("e\u{0301}🇨🇳").collect();
+//! assert_eq!(clusters, vec!["e\u{0301}", "🇨🇳"]);
+//!
+//! let breaks: Vec<(usize, BreakKind)> = linebreaks("foo bar").collect();
+//! assert_eq!(
+//!     breaks,
+//!     vec![(4, BreakKind::Allowed), (7, BreakKind::Mandatory)]
+//! );
+//! ```
+
+mod tables;
+
+pub mod grapheme;
+pub mod linebreak;
+pub mod width;

@@ -1,0 +1,73 @@
+use std::bench::{Bencher, black_box};
+
+use unicode::{grapheme::graphemes, linebreak::linebreaks, width::str_width};
+
+const ASCII_CODE: &str = "fn parse_header(input: &str, max_len: usize) -> Option<usize> {\n    let mut idx = 0;\n    while idx < input.len() && idx < max_len {\n        if input.as_bytes()[idx] == b'\\n' {\n            return Some(idx + 1);\n        }\n        idx += 1;\n    }\n    None\n}\n";
+
+const MIXED_TEXT: &str = "Hello, 世界! 这是一段包含 English words、数字 1,234.56、标识符 std::io::Result、组合字符 cafe\u{0301} 和表情 👨‍👩‍👧‍👦 🇨🇳 👋🏽 的混合文本。\n第二行包含 URL https://example.com/path/to/file 和全角标点（中文）「测试」《例子》！\n";
+
+#[bench]
+fn bench_str_width_ascii(b: &mut Bencher) {
+    let text = ASCII_CODE.repeat(16);
+    b.set_bytes(text.len() as u64);
+    b.iter(|| black_box(str_width(black_box(text.as_str()))));
+}
+
+#[bench]
+fn bench_str_width_mixed(b: &mut Bencher) {
+    let text = MIXED_TEXT.repeat(16);
+    b.set_bytes(text.len() as u64);
+    b.iter(|| black_box(str_width(black_box(text.as_str()))));
+}
+
+#[bench]
+fn bench_graphemes_ascii(b: &mut Bencher) {
+    let text = ASCII_CODE.repeat(16);
+    b.set_bytes(text.len() as u64);
+    b.iter(|| {
+        let mut count: usize = 0;
+        for g in graphemes(black_box(text.as_str())) {
+            count += g.len();
+        }
+        black_box(count)
+    });
+}
+
+#[bench]
+fn bench_graphemes_mixed(b: &mut Bencher) {
+    let text = MIXED_TEXT.repeat(16);
+    b.set_bytes(text.len() as u64);
+    b.iter(|| {
+        let mut count: usize = 0;
+        for g in graphemes(black_box(text.as_str())) {
+            count += g.len();
+        }
+        black_box(count)
+    });
+}
+
+#[bench]
+fn bench_linebreaks_ascii(b: &mut Bencher) {
+    let text = ASCII_CODE.repeat(16);
+    b.set_bytes(text.len() as u64);
+    b.iter(|| {
+        let mut count: usize = 0;
+        for (pos, _) in linebreaks(black_box(text.as_str())) {
+            count += pos;
+        }
+        black_box(count)
+    });
+}
+
+#[bench]
+fn bench_linebreaks_mixed(b: &mut Bencher) {
+    let text = MIXED_TEXT.repeat(16);
+    b.set_bytes(text.len() as u64);
+    b.iter(|| {
+        let mut count: usize = 0;
+        for (pos, _) in linebreaks(black_box(text.as_str())) {
+            count += pos;
+        }
+        black_box(count)
+    });
+}

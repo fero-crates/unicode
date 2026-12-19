@@ -1,0 +1,460 @@
+//! UAX #29 Extended Grapheme Cluster segmentation.
+//!
+//! Splits UTF-8 strings into user-perceived characters (extended grapheme
+//! clusters), handling CRLF sequences, combining marks, Hangul Jamo,
+//! regional-indicator flag pairs, emoji ZWJ sequences, and Indic conjuncts.
+//!
+//! # Examples
+//!
+//! ```
+//! use unicode::grapheme::{graphemes, is_grapheme_boundary};
+//!
+//! let parts: Vec<&str> = graphemes("e\u{0301}👨‍👩‍👧‍👦🇨🇳").collect();
+//! assert_eq!(parts, vec!["e\u{0301}", "👨‍👩‍👧‍👦", "🇨🇳"]);
+//! assert!(is_grapheme_boundary("a\r\nb", 0));
+//! assert!(!is_grapheme_boundary("a\r\nb", 2));
+//! assert!(is_grapheme_boundary("a\r\nb", 3));
+//! ```
+
+use crate::tables::{
+    FLAG_EXT_PICT, GCB_CONTROL, GCB_CR, GCB_EXTEND, GCB_L, GCB_LF, GCB_LV, GCB_LVT, GCB_MASK,
+    GCB_PREPEND, GCB_RI, GCB_SPACING_MARK, GCB_T, GCB_V, GCB_ZWJ, INCB_CONSONANT, INCB_EXTEND,
+    INCB_LINKER, INCB_MASK, grapheme_prop,
+};
+
+/// Decodes the char starting at `pos` (must be a valid char boundary `<
+/// s.len()`).
+#[inline]
+pub(crate) fn decode_char_at(s: &str, pos: usize) -> (char, usize) {
+    let bytes = s.as_bytes();
+    let b0 = bytes[pos];
+    if b0 < 0x80 {
+        return (b0 as char, pos + 1);
+    }
+    if b0 < 0xE0 {
+        let cp = (((b0 & 0x1F) as u32) << 6) | ((bytes[pos + 1] & 0x3F) as u32);
+        return (char::from_u32(cp).unwrap(), pos + 2);
+    }
+    if b0 < 0xF0 {
+        let cp = (((b0 & 0x0F) as u32) << 12)
+            | (((bytes[pos + 1] & 0x3F) as u32) << 6)
+            | ((bytes[pos + 2] & 0x3F) as u32);
+        return (char::from_u32(cp).unwrap(), pos + 3);
+    }
+    let cp = (((b0 & 0x07) as u32) << 18)
+        | (((bytes[pos + 1] & 0x3F) as u32) << 12)
+        | (((bytes[pos + 2] & 0x3F) as u32) << 6)
+        | ((bytes[pos + 3] & 0x3F) as u32);
+    (char::from_u32(cp).unwrap(), pos + 4)
+}
+
+/// Decodes the char ending at `pos` (must be a valid char boundary `> 0`).
+#[inline]
+fn decode_char_before(s: &str, pos: usize) -> (char, usize) {
+    let bytes = s.as_bytes();
+    let b = bytes[pos - 1];
+    if b < 0x80 {
+        return (b as char, pos - 1);
+    }
+    let mut start = pos - 1;
+    while start > 0 && (bytes[start] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    let (ch, _) = decode_char_at(s, start);
+    (ch, start)
+}
+
+/// Evaluates whether a UAX #29 boundary exists between the char starting at
+/// `prev_start` (with precomputed `prev_prop`) and the char starting at
+/// `byte_idx` (with precomputed `next_prop`).
+#[inline]
+fn is_boundary_between(s: &str, prev_start: usize, prev_prop: u8, next_prop: u8) -> bool {
+    let prev_gcb = prev_prop & GCB_MASK;
+    let next_gcb = next_prop & GCB_MASK;
+
+    // GB3: CR × LF
+    if prev_gcb == GCB_CR && next_gcb == GCB_LF {
+        return false;
+    }
+    // GB4: (Control | CR | LF) ÷
+    if prev_gcb == GCB_CONTROL || prev_gcb == GCB_CR || prev_gcb == GCB_LF {
+        return true;
+    }
+    // GB5: ÷ (Control | CR | LF)
+    if next_gcb == GCB_CONTROL || next_gcb == GCB_CR || next_gcb == GCB_LF {
+        return true;
+    }
+    // GB6: L × (L | V | LV | LVT)
+    if prev_gcb == GCB_L
+        && (next_gcb == GCB_L || next_gcb == GCB_V || next_gcb == GCB_LV || next_gcb == GCB_LVT)
+    {
+        return false;
+    }
+    // GB7: (LV | V) × (V | T)
+    if (prev_gcb == GCB_LV || prev_gcb == GCB_V) && (next_gcb == GCB_V || next_gcb == GCB_T) {
+        return false;
+    }
+    // GB8: (LVT | T) × T
+    if (prev_gcb == GCB_LVT || prev_gcb == GCB_T) && next_gcb == GCB_T {
+        return false;
+    }
+    // GB9: × (Extend | ZWJ)
+    if next_gcb == GCB_EXTEND || next_gcb == GCB_ZWJ {
+        return false;
+    }
+    // GB9a: × SpacingMark
+    if next_gcb == GCB_SPACING_MARK {
+        return false;
+    }
+    // GB9b: Prepend ×
+    if prev_gcb == GCB_PREPEND {
+        return false;
+    }
+    // GB9c: \p{InCB=Consonant} [\p{InCB=Extend} \p{InCB=Linker}]*
+    // \p{InCB=Linker} [\p{InCB=Extend} \p{InCB=Linker}]* ×
+    // \p{InCB=Consonant}
+    if (next_prop & INCB_MASK) == INCB_CONSONANT {
+        let prev_incb = prev_prop & INCB_MASK;
+        if prev_incb == INCB_LINKER || prev_incb == INCB_EXTEND {
+            let mut saw_linker = prev_incb == INCB_LINKER;
+            let mut p = prev_start;
+            while p > 0 {
+                let (c, c_start) = decode_char_before(s, p);
+                let c_incb = grapheme_prop(c) & INCB_MASK;
+                if c_incb == INCB_LINKER {
+                    saw_linker = true;
+                    p = c_start;
+                } else if c_incb == INCB_EXTEND {
+                    p = c_start;
+                } else if c_incb == INCB_CONSONANT {
+                    if saw_linker {
+                        return false;
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    // GB11: \p{Extended_Pictographic} Extend* ZWJ × \p{Extended_Pictographic}
+    if prev_gcb == GCB_ZWJ && (next_prop & FLAG_EXT_PICT) != 0 {
+        let mut p = prev_start;
+        while p > 0 {
+            let (c, c_start) = decode_char_before(s, p);
+            let c_prop = grapheme_prop(c);
+            if (c_prop & GCB_MASK) == GCB_EXTEND {
+                p = c_start;
+            } else {
+                if (c_prop & FLAG_EXT_PICT) != 0 {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    // GB12 / GB13: sot (RI RI)* RI × RI  and  [^RI] (RI RI)* RI × RI
+    if prev_gcb == GCB_RI && next_gcb == GCB_RI {
+        let mut ri_count: usize = 1;
+        let mut p = prev_start;
+        while p > 0 {
+            let (c, c_start) = decode_char_before(s, p);
+            if (grapheme_prop(c) & GCB_MASK) == GCB_RI {
+                ri_count += 1;
+                p = c_start;
+            } else {
+                break;
+            }
+        }
+        if ri_count % 2 == 1 {
+            return false;
+        }
+    }
+
+    // GB999: Any ÷ Any
+    true
+}
+
+/// Returns whether `byte_idx` is an extended grapheme cluster boundary in `s`.
+///
+/// Byte offsets `0` and `s.len()` are always grapheme boundaries. Offsets past
+/// `s.len()` or inside a multi-byte UTF-8 code point return `false`.
+///
+/// # Examples
+///
+/// ```
+/// use unicode::grapheme::is_grapheme_boundary;
+///
+/// assert!(is_grapheme_boundary("e\u{0301}", 0));
+/// assert!(!is_grapheme_boundary("e\u{0301}", 1));
+/// assert!(is_grapheme_boundary("e\u{0301}", 3));
+/// ```
+pub fn is_grapheme_boundary(s: &str, byte_idx: usize) -> bool {
+    let len = s.len();
+    if byte_idx == 0 || byte_idx == len {
+        return true;
+    }
+    if byte_idx > len || !s.is_char_boundary(byte_idx) {
+        return false;
+    }
+
+    let bytes = s.as_bytes();
+    let prev_b = bytes[byte_idx - 1];
+    let next_b = bytes[byte_idx];
+    // ASCII fast path: only `\r\n` suppresses a boundary between two ASCII
+    // bytes.
+    if prev_b < 0x80 && next_b < 0x80 {
+        return !(prev_b == b'\r' && next_b == b'\n');
+    }
+
+    let (prev_ch, prev_start) = decode_char_before(s, byte_idx);
+    let (next_ch, _) = decode_char_at(s, byte_idx);
+    is_boundary_between(
+        s,
+        prev_start,
+        grapheme_prop(prev_ch),
+        grapheme_prop(next_ch),
+    )
+}
+
+/// Returns the byte offset of the next extended grapheme cluster boundary
+/// strictly after `byte_idx`, or `None` if `byte_idx >= s.len()`.
+///
+/// # Examples
+///
+/// ```
+/// use unicode::grapheme::next_grapheme_boundary;
+///
+/// let s = "a\r\n🇨🇳";
+/// assert_eq!(next_grapheme_boundary(s, 0), Some(1));
+/// assert_eq!(next_grapheme_boundary(s, 1), Some(3));
+/// assert_eq!(next_grapheme_boundary(s, 3), Some(s.len()));
+/// assert_eq!(next_grapheme_boundary(s, s.len()), None);
+/// ```
+pub fn next_grapheme_boundary(s: &str, byte_idx: usize) -> Option<usize> {
+    let len = s.len();
+    if byte_idx >= len {
+        return None;
+    }
+
+    let bytes = s.as_bytes();
+    let (mut prev_start, mut prev_prop, mut pos) = if s.is_char_boundary(byte_idx) {
+        let b0 = bytes[byte_idx];
+        if b0 < 0x80 {
+            if b0 == b'\r' {
+                if byte_idx + 1 < len && bytes[byte_idx + 1] == b'\n' {
+                    return Some(byte_idx + 2);
+                }
+                return Some(byte_idx + 1);
+            }
+            if b0 < 0x20 || b0 == 0x7F {
+                return Some(byte_idx + 1);
+            }
+            if byte_idx + 1 == len || bytes[byte_idx + 1] < 0x80 {
+                return Some(byte_idx + 1);
+            }
+            (byte_idx, grapheme_prop(b0 as char), byte_idx + 1)
+        } else {
+            let (ch, next) = decode_char_at(s, byte_idx);
+            let prop = grapheme_prop(ch);
+            // Common non-ASCII fast path: if next byte is ASCII and current
+            // char is plain Other (e.g. CJK ideograph), break immediately.
+            if next == len || (bytes[next] < 0x80 && (prop & GCB_MASK) == 0) {
+                return Some(next);
+            }
+            (byte_idx, prop, next)
+        }
+    } else {
+        let next = s.ceil_char_boundary(byte_idx);
+        if next >= len {
+            return Some(len);
+        }
+        let (prev_ch, prev_s) = decode_char_before(s, next);
+        (prev_s, grapheme_prop(prev_ch), next)
+    };
+
+    while pos < len {
+        let (next_ch, next_pos) = decode_char_at(s, pos);
+        let next_prop = grapheme_prop(next_ch);
+        if is_boundary_between(s, prev_start, prev_prop, next_prop) {
+            return Some(pos);
+        }
+        prev_start = pos;
+        prev_prop = next_prop;
+        pos = next_pos;
+    }
+    Some(len)
+}
+
+/// Returns the byte offset of the previous extended grapheme cluster boundary
+/// strictly before `byte_idx`, or `None` if `byte_idx == 0`.
+///
+/// # Examples
+///
+/// ```
+/// use unicode::grapheme::prev_grapheme_boundary;
+///
+/// let s = "a\r\n🇨🇳";
+/// assert_eq!(prev_grapheme_boundary(s, s.len()), Some(3));
+/// assert_eq!(prev_grapheme_boundary(s, 3), Some(1));
+/// assert_eq!(prev_grapheme_boundary(s, 1), Some(0));
+/// assert_eq!(prev_grapheme_boundary(s, 0), None);
+/// ```
+pub fn prev_grapheme_boundary(s: &str, byte_idx: usize) -> Option<usize> {
+    if byte_idx == 0 {
+        return None;
+    }
+    let len = s.len();
+    let clamped = if byte_idx > len { len } else { byte_idx };
+    let mut pos = if s.is_char_boundary(clamped) {
+        let (_, prev) = decode_char_before(s, clamped);
+        prev
+    } else {
+        s.floor_char_boundary(clamped)
+    };
+
+    if pos == 0 {
+        return Some(0);
+    }
+
+    let bytes = s.as_bytes();
+    if bytes[pos - 1] < 0x80 && bytes[pos] < 0x80 {
+        if bytes[pos - 1] == b'\r' && bytes[pos] == b'\n' {
+            return Some(pos - 1);
+        }
+        return Some(pos);
+    }
+
+    while pos > 0 && !is_grapheme_boundary(s, pos) {
+        let (_, prev) = decode_char_before(s, pos);
+        pos = prev;
+    }
+    Some(pos)
+}
+
+/// An iterator over the extended grapheme clusters of a string slice.
+///
+/// Created by [`graphemes`]. Supports both forward and reverse iteration.
+#[derive(Clone)]
+pub struct Graphemes<'a> {
+    s: &'a str,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for Graphemes<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        if self.front >= self.back {
+            return None;
+        }
+        let start = self.front;
+        let bytes = self.s.as_bytes();
+        let b0 = bytes[start];
+        if b0 < 0x80 {
+            if b0 == b'\r' {
+                let end = if start + 1 < self.back && bytes[start + 1] == b'\n' {
+                    start + 2
+                } else {
+                    start + 1
+                };
+                self.front = end;
+                return Some(&self.s[start..end]);
+            }
+            if b0 < 0x20 || b0 == 0x7F || start + 1 == self.back || bytes[start + 1] < 0x80 {
+                let end = start + 1;
+                self.front = end;
+                return Some(&self.s[start..end]);
+            }
+        }
+        let end = next_grapheme_boundary(self.s, start)?;
+        let clamped = if end > self.back { self.back } else { end };
+        self.front = clamped;
+        Some(&self.s[start..clamped])
+    }
+}
+
+impl<'a> DoubleEndedIterator for Graphemes<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a str> {
+        if self.front >= self.back {
+            return None;
+        }
+        let end = self.back;
+        let start = prev_grapheme_boundary(self.s, end)?;
+        let clamped = if start < self.front {
+            self.front
+        } else {
+            start
+        };
+        self.back = clamped;
+        Some(&self.s[clamped..end])
+    }
+}
+
+/// An iterator over the extended grapheme clusters of a string slice and their
+/// starting byte offsets.
+///
+/// Created by [`grapheme_indices`]. Supports both forward and reverse
+/// iteration.
+#[derive(Clone)]
+pub struct GraphemeIndices<'a> {
+    inner: Graphemes<'a>,
+}
+
+impl<'a> Iterator for GraphemeIndices<'a> {
+    type Item = (usize, &'a str);
+
+    #[inline]
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        let start = self.inner.front;
+        let g = self.inner.next()?;
+        Some((start, g))
+    }
+}
+
+impl<'a> DoubleEndedIterator for GraphemeIndices<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<(usize, &'a str)> {
+        let g = self.inner.next_back()?;
+        Some((self.inner.back, g))
+    }
+}
+
+/// Returns an iterator over the extended grapheme clusters in `s`.
+///
+/// # Examples
+///
+/// ```
+/// use unicode::grapheme::graphemes;
+///
+/// let clusters: Vec<&str> = graphemes("a\u{0301}b").collect();
+/// assert_eq!(clusters, vec!["a\u{0301}", "b"]);
+/// ```
+#[inline]
+pub fn graphemes(s: &str) -> Graphemes<'_> {
+    Graphemes {
+        s,
+        front: 0,
+        back: s.len(),
+    }
+}
+
+/// Returns an iterator over `(byte_offset, grapheme)` pairs in `s`.
+///
+/// # Examples
+///
+/// ```
+/// use unicode::grapheme::grapheme_indices;
+///
+/// let items: Vec<(usize, &str)> = grapheme_indices("a\u{0301}b").collect();
+/// assert_eq!(items, vec![(0, "a\u{0301}"), (3, "b")]);
+/// ```
+#[inline]
+pub fn grapheme_indices(s: &str) -> GraphemeIndices<'_> {
+    GraphemeIndices {
+        inner: graphemes(s),
+    }
+}

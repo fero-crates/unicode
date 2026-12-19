@@ -1,0 +1,300 @@
+//! Display column width for terminals, editors, and TUI cell grids.
+//!
+//! Computes how many monospace terminal columns a character or UTF-8 string
+//! occupies. [`str_width`] and [`str_width_cjk`] are grapheme-cluster-aware
+//! and handle ASCII fast paths, combining marks, East Asian wide/fullwidth
+//! characters, ZWJ emoji sequences, regional-indicator flags, emoji variation
+//! selectors (`U+FE0F` / `U+FE0E`), keycap sequences, and skin-tone modifiers.
+//!
+//! # Examples
+//!
+//! ```
+//! use unicode::width::{char_width, char_width_cjk, str_width, str_width_cjk};
+//!
+//! assert_eq!(char_width('a'), Some(1));
+//! assert_eq!(char_width('中'), Some(2));
+//! assert_eq!(char_width('\u{0301}'), Some(0));
+//! assert_eq!(char_width('\n'), None);
+//!
+//! assert_eq!(str_width("hello"), 5);
+//! assert_eq!(str_width("e\u{0301}"), 1);
+//! assert_eq!(str_width("👨‍👩‍👧‍👦"), 2);
+//! assert_eq!(str_width("🇨🇳"), 2);
+//! assert_eq!(char_width('α'), Some(1));
+//! assert_eq!(char_width_cjk('α'), Some(2));
+//! assert_eq!(str_width_cjk("αβ"), 4);
+//! ```
+
+use crate::{
+    grapheme::{decode_char_at, graphemes},
+    tables::{W_AMBIG, W_CONTROL, W_WIDE, W_ZERO, is_extended_pictographic, width_class},
+};
+
+#[inline]
+fn char_width_inner(c: char, cjk: bool) -> Option<usize> {
+    if c.is_ascii() {
+        let b = c as u8;
+        if b < 0x20 || b == 0x7F {
+            return None;
+        }
+        return Some(1);
+    }
+    match width_class(c) {
+        W_CONTROL => None,
+        W_ZERO => Some(0),
+        W_WIDE => Some(2),
+        W_AMBIG => Some(if cjk { 2 } else { 1 }),
+        _ => Some(1),
+    }
+}
+
+/// Returns the display column width of `c`, or `None` for C0/C1 control
+/// characters.
+///
+/// - C0 (`U+0000..=U+001F`), DEL (`U+007F`), and C1 (`U+0080..=U+009F`) return
+///   `None`.
+/// - Zero-width, combining, format, and default-ignorable characters return
+///   `Some(0)`.
+/// - East Asian Wide/Fullwidth and standard Emoji presentation characters
+///   return `Some(2)`.
+/// - All other characters (including East Asian Ambiguous) return `Some(1)`.
+///
+/// # Examples
+///
+/// ```
+/// use unicode::width::char_width;
+///
+/// assert_eq!(char_width('A'), Some(1));
+/// assert_eq!(char_width('漢'), Some(2));
+/// assert_eq!(char_width('😀'), Some(2));
+/// assert_eq!(char_width('\u{200D}'), Some(0));
+/// assert_eq!(char_width('\x1b'), None);
+/// ```
+#[inline]
+pub fn char_width(c: char) -> Option<usize> {
+    char_width_inner(c, false)
+}
+
+/// Returns the display column width of `c` in CJK/East Asian ambiguous-wide
+/// mode, or `None` for C0/C1 control characters.
+///
+/// Identical to [`char_width`] except that non-zero-width East Asian Ambiguous
+/// characters (such as Greek/Cyrillic letters, box-drawing characters, and
+/// certain punctuation) return `Some(2)` instead of `Some(1)`.
+///
+/// # Examples
+///
+/// ```
+/// use unicode::width::char_width_cjk;
+///
+/// assert_eq!(char_width_cjk('a'), Some(1));
+/// assert_eq!(char_width_cjk('─'), Some(2));
+/// assert_eq!(char_width_cjk('\u{0301}'), Some(0));
+/// ```
+#[inline]
+pub fn char_width_cjk(c: char) -> Option<usize> {
+    char_width_inner(c, true)
+}
+
+#[inline]
+fn is_regional_indicator(c: char) -> bool {
+    let cp = c as u32;
+    cp >= 0x1F1E6 && cp <= 0x1F1FF
+}
+
+#[inline]
+fn is_skin_tone_modifier(c: char) -> bool {
+    let cp = c as u32;
+    cp >= 0x1F3FB && cp <= 0x1F3FF
+}
+
+#[inline]
+fn is_hangul_jamo_l(c: char) -> bool {
+    let cp = c as u32;
+    (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0xA960 && cp <= 0xA97C)
+}
+
+#[inline]
+fn is_keycap_base(c: char) -> bool {
+    c == '#' || c == '*' || c.is_ascii_digit()
+}
+
+/// Computes the display width of a single extended grapheme cluster.
+fn grapheme_width(g: &str, cjk: bool) -> usize {
+    if g.is_empty() {
+        return 0;
+    }
+    let (first, first_end) = decode_char_at(g, 0);
+    // Single-code-point cluster (most common non-ASCII case).
+    if first_end == g.len() {
+        return char_width_inner(first, cjk).unwrap_or(0);
+    }
+
+    // Regional Indicator flag pair (e.g., 🇨🇳) renders as a single 2-column
+    // glyph.
+    if is_regional_indicator(first) {
+        let (second, _) = decode_char_at(g, first_end);
+        if is_regional_indicator(second) {
+            return 2;
+        }
+        return char_width_inner(first, cjk).unwrap_or(0);
+    }
+
+    // Hangul Leading Jamo cluster (L+ V* T*): entire syllable takes 2 columns.
+    if is_hangul_jamo_l(first) {
+        return 2;
+    }
+
+    let first_ext_pict = is_extended_pictographic(first);
+    let mut has_ext_pict = first_ext_pict;
+    let mut has_zwj = false;
+    let mut has_skin_tone = false;
+    let mut has_keycap = false;
+    // 0 = none, 15 = VS15 (U+FE0E text), 16 = VS16 (U+FE0F emoji)
+    let mut last_vs: u8 = 0;
+
+    let mut pos = first_end;
+    let mut sum_width = char_width_inner(first, cjk).unwrap_or(0);
+    while pos < g.len() {
+        let (ch, next_pos) = decode_char_at(g, pos);
+        pos = next_pos;
+        if ch == '\u{200D}' {
+            has_zwj = true;
+        } else if ch == '\u{FE0F}' {
+            last_vs = 16;
+        } else if ch == '\u{FE0E}' {
+            last_vs = 15;
+        } else if ch == '\u{20E3}' {
+            has_keycap = true;
+        } else if is_skin_tone_modifier(ch) {
+            has_skin_tone = true;
+            // Skin tone modifier following an emoji adds 0 columns.
+            if !has_ext_pict {
+                sum_width += char_width_inner(ch, cjk).unwrap_or(0);
+            }
+        } else {
+            if is_extended_pictographic(ch) {
+                has_ext_pict = true;
+            }
+            if !has_zwj {
+                sum_width += char_width_inner(ch, cjk).unwrap_or(0);
+            }
+        }
+    }
+
+    // Keycap emoji sequence (e.g., "1\u{FE0F}\u{20E3}", "#\u{FE0F}\u{20E3}").
+    if has_keycap && is_keycap_base(first) {
+        return if last_vs == 15 { 1 } else { 2 };
+    }
+
+    // ZWJ emoji sequence (e.g., 👨‍👩‍👧‍👦, 🏳️‍🌈, ❤️‍🔥) renders as width 2.
+    if has_zwj && has_ext_pict {
+        return if last_vs == 15 { 1 } else { 2 };
+    }
+
+    // Explicit emoji/text variation selector on an emoji/pictographic
+    // character.
+    if first_ext_pict {
+        if last_vs == 16 {
+            return 2;
+        }
+        if last_vs == 15 {
+            return 1;
+        }
+        // Emoji modifier sequence (e.g., ☝🏽, 👍🏽) renders as width 2.
+        if has_skin_tone {
+            return 2;
+        }
+    }
+
+    sum_width
+}
+
+fn str_width_inner(s: &str, cjk: bool) -> usize {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut width: usize = 0;
+    let mut i: usize = 0;
+
+    // Single-pass ASCII fast path: zero UTF-8 decoding and zero table lookups.
+    while i < len {
+        let b = bytes[i];
+        if b >= 0x80 {
+            break;
+        }
+        if b >= 0x20 && b < 0x7F {
+            width += 1;
+        }
+        i += 1;
+    }
+
+    if i == len {
+        return width;
+    }
+
+    // If the immediately preceding byte was printable ASCII, it may be the
+    // base of a multi-code-point grapheme (e.g., "e\u{0301}" or
+    // "1\u{FE0F}\u{20E3}").
+    let start = if i > 0 {
+        let prev = bytes[i - 1];
+        if prev >= 0x20 && prev < 0x7F {
+            width -= 1;
+            i - 1
+        } else {
+            i
+        }
+    } else {
+        0
+    };
+
+    for g in graphemes(&s[start..]) {
+        if g.len() == 1 {
+            let b = g.as_bytes()[0];
+            if b >= 0x20 && b < 0x7F {
+                width += 1;
+            }
+        } else {
+            width += grapheme_width(g, cjk);
+        }
+    }
+    width
+}
+
+/// Returns the total display column width of `s`.
+///
+/// Uses an ASCII fast path and falls back to UAX #29 grapheme-cluster width
+/// calculation for non-ASCII content.
+///
+/// # Examples
+///
+/// ```
+/// use unicode::width::str_width;
+///
+/// assert_eq!(str_width("hello"), 5);
+/// assert_eq!(str_width("你好"), 4);
+/// assert_eq!(str_width("e\u{0301}"), 1);
+/// assert_eq!(str_width("👨‍👩‍👧‍👦"), 2);
+/// assert_eq!(str_width("🇨🇳"), 2);
+/// assert_eq!(str_width("❤\u{FE0F}"), 2);
+/// assert_eq!(str_width("⚡\u{FE0E}"), 1);
+/// assert_eq!(str_width("👋🏽"), 2);
+/// ```
+#[inline]
+pub fn str_width(s: &str) -> usize {
+    str_width_inner(s, false)
+}
+
+/// Returns the total display column width of `s` in CJK ambiguous-wide mode.
+///
+/// # Examples
+///
+/// ```
+/// use unicode::width::str_width_cjk;
+///
+/// assert_eq!(str_width_cjk("hello"), 5);
+/// assert_eq!(str_width_cjk("─│┌┐"), 8);
+/// ```
+#[inline]
+pub fn str_width_cjk(s: &str) -> usize {
+    str_width_inner(s, true)
+}

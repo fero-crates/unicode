@@ -1,0 +1,9 @@
+[package]
+name = "unicode"
+version = "0.1.0"
+description = "Zero-dependency Unicode display width, UAX #29 grapheme segmentation, and UAX #14 line breaking"
+license = "MIT"
+repository = "https://github.com/fero-crates/unicode"
+authors = ["Fero Contributors"]
+categories = ["text-processing", "internationalization"]
+keywords = ["unicode", "width", "grapheme", "linebreak", "tui"]
