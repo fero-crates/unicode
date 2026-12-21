@@ -51,12 +51,9 @@ fn char_width_inner(c: char, cjk: bool) -> Option<usize> {
 /// Returns the display column width of `c`, or `None` for C0/C1 control
 /// characters.
 ///
-/// - C0 (`U+0000..=U+001F`), DEL (`U+007F`), and C1 (`U+0080..=U+009F`) return
-///   `None`.
-/// - Zero-width, combining, format, and default-ignorable characters return
-///   `Some(0)`.
-/// - East Asian Wide/Fullwidth and standard Emoji presentation characters
-///   return `Some(2)`.
+/// - C0 (`U+0000..=U+001F`), DEL (`U+007F`), and C1 (`U+0080..=U+009F`) return `None`.
+/// - Zero-width, combining, format, and default-ignorable characters return `Some(0)`.
+/// - East Asian Wide/Fullwidth and standard Emoji presentation characters return `Some(2)`.
 /// - All other characters (including East Asian Ambiguous) return `Some(1)`.
 ///
 /// # Examples

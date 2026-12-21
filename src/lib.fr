@@ -1,17 +1,18 @@
+#![deny(missing_docs)]
+
 //! Zero-dependency Unicode text utilities for editors, TUI cell grids, and
 //! terminal emulators.
 //!
 //! `unicode` provides three table-driven modules backed by compact Unicode
 //! 16.0.0 lookup tables with ASCII fast paths:
 //!
-//! - [`width`]: monospace display column width for individual characters and
-//!   grapheme-aware strings (including CJK ambiguous-wide mode, ZWJ emoji
-//!   sequences, regional-indicator flags, variation selectors, and skin-tone
-//!   modifiers).
-//! - [`grapheme`]: UAX #29 Extended Grapheme Cluster segmentation with forward,
-//!   reverse, and random-access boundary helpers.
-//! - [`linebreak`]: UAX #14 line breaking for editor soft-wrapping across mixed
-//!   Latin, CJK, punctuation, numeric, and code text.
+//! - [`width`]: monospace display column width for individual characters and grapheme-aware strings
+//!   (including CJK ambiguous-wide mode, ZWJ emoji sequences, regional-indicator flags, variation
+//!   selectors, and skin-tone modifiers).
+//! - [`grapheme`]: UAX #29 Extended Grapheme Cluster segmentation with forward, reverse, and
+//!   random-access boundary helpers.
+//! - [`linebreak`]: UAX #14 line breaking for editor soft-wrapping across mixed Latin, CJK,
+//!   punctuation, numeric, and code text.
 //!
 //! # Quick Start
 //!

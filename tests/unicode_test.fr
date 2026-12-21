@@ -499,7 +499,6 @@ fn linebreak_cjk_kana_punctuation_and_mixed() {
     );
 }
 
-
 #[test]
 fn graphemes_double_ended_interleaved_and_tag_flag() {
     let england = "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
