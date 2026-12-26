@@ -1,0 +1,82 @@
+//! Soft-wrapping Unicode text to a fixed terminal column width.
+//!
+//! Combines `unicode::linebreak` (UAX #14 opportunities), `unicode::width`
+//! (display column widths), and `unicode::grapheme` (fallback cluster splitting
+//! for words wider than the target column width).
+
+use unicode::{
+    grapheme::graphemes,
+    linebreak::{BreakKind, linebreaks},
+    width::str_width,
+};
+
+fn push_hard_wrapped(out: &mut Vec<String>, segment: &str, max_cols: usize) {
+    let mut current = String::new();
+    let mut cols: usize = 0;
+    for cluster in graphemes(segment) {
+        let w = str_width(cluster);
+        if cols > 0 && cols + w > max_cols {
+            out.push(current);
+            current = String::new();
+            cols = 0;
+        }
+        current.push_str(cluster);
+        cols += w;
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+}
+
+fn soft_wrap(text: &str, max_cols: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_cols: usize = 0;
+    let mut seg_start: usize = 0;
+
+    for (break_pos, kind) in linebreaks(text) {
+        let raw_seg = &text[seg_start..break_pos];
+        seg_start = break_pos;
+
+        let seg = raw_seg.strip_suffix('\n').unwrap_or(raw_seg);
+        let seg = seg.strip_suffix('\r').unwrap_or(seg);
+        let seg_cols = str_width(seg);
+
+        if current_cols > 0 && current_cols + seg_cols > max_cols {
+            lines.push(current.trim_end().to_string());
+            current = String::new();
+            current_cols = 0;
+        }
+
+        if seg_cols > max_cols {
+            push_hard_wrapped(&mut lines, seg, max_cols);
+        } else {
+            current.push_str(seg);
+            current_cols += seg_cols;
+        }
+
+        if kind == BreakKind::Mandatory {
+            lines.push(current.trim_end().to_string());
+            current = String::new();
+            current_cols = 0;
+        }
+    }
+
+    if !current.is_empty() {
+        lines.push(current.trim_end().to_string());
+    }
+    lines
+}
+
+fn main() {
+    let sample = "Hello, 世界! Soft-wrapping handles English, 日本語, café\u{0301}, and 👨‍👩‍👧‍👦 🇨🇳 emoji cleanly.\nSupercalifragilisticexpialidocious";
+    let width = 22;
+
+    println!("Wrapping to {} columns:", width);
+    println!("+{}+", "-".repeat(width));
+    for line in soft_wrap(sample, width).iter() {
+        let pad = width.saturating_sub(str_width(line.as_str()));
+        println!("|{}{}|", line, " ".repeat(pad));
+    }
+    println!("+{}+", "-".repeat(width));
+}

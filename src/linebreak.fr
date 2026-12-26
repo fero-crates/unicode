@@ -79,7 +79,7 @@ fn is_hangul(lb: u8) -> bool {
 /// `(s.len(), BreakKind::Mandatory)`. An empty string yields no items.
 ///
 /// Created by [`linebreaks`].
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct LineBreaks<'a> {
     s: &'a str,
     pos: usize,
@@ -116,7 +116,11 @@ impl<'a> LineBreaks<'a> {
         }
         let (first_lb, next_pos) = next_lb_token(s, 0);
         // LB10: Treat any remaining CM/ZWJ at start of text as AL.
-        let eff = if first_lb == LB_CM { LB_AL } else { first_lb };
+        let eff = if is_cm_or_zwj(first_lb) {
+            LB_AL
+        } else {
+            first_lb
+        };
         LineBreaks {
             s,
             pos: next_pos,
@@ -396,7 +400,13 @@ impl<'a> LineBreaks<'a> {
 
     #[inline]
     fn reset_to(&mut self, curr_raw: u8) {
-        let eff = if curr_raw == LB_CM { LB_AL } else { curr_raw };
+        // LB10: Treat any remaining CM/ZWJ at start of text or after a break
+        // as AL.
+        let eff = if is_cm_or_zwj(curr_raw) {
+            LB_AL
+        } else {
+            curr_raw
+        };
         self.prev_lb = eff;
         self.raw_prev_lb = curr_raw;
         self.saw_sp = curr_raw == LB_SP;
@@ -478,4 +488,47 @@ impl<'a> Iterator for LineBreaks<'a> {
 #[inline]
 pub fn linebreaks(s: &str) -> LineBreaks<'_> {
     LineBreaks::new(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lb10_zwj_at_start_and_after_break_acts_as_al() {
+        // Leading ZWJ followed by CM and AL: LB8a joins ZWJ × CM, LB10 maps
+        // leading ZWJ to AL so LB28 keeps AL × AL intact without breaking.
+        let s = "\u{200D}\u{0301}a";
+        let breaks: Vec<(usize, BreakKind)> = linebreaks(s).collect();
+        assert_eq!(breaks, vec![(s.len(), BreakKind::Mandatory)]);
+
+        // Same after a mandatory newline (exercising `reset_to`).
+        let after_nl = "x\n\u{200D}\u{0301}a";
+        let breaks_nl: Vec<(usize, BreakKind)> = linebreaks(after_nl).collect();
+        assert_eq!(
+            breaks_nl,
+            vec![
+                (2, BreakKind::Mandatory),
+                (after_nl.len(), BreakKind::Mandatory),
+            ]
+        );
+
+        // Same after a zero-width space (LB8 `reset_to`).
+        let after_zw = "x\u{200B}\u{200D}\u{0301}a";
+        let breaks_zw: Vec<(usize, BreakKind)> = linebreaks(after_zw).collect();
+        assert_eq!(
+            breaks_zw,
+            vec![
+                (4, BreakKind::Allowed),
+                (after_zw.len(), BreakKind::Mandatory),
+            ]
+        );
+    }
+
+    #[test]
+    fn linebreaks_derives_debug() {
+        let iter = linebreaks("hello world");
+        let dbg = format!("{:?}", iter);
+        assert!(dbg.contains("LineBreaks"));
+    }
 }

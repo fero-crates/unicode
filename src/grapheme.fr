@@ -31,21 +31,8 @@ pub(crate) fn decode_char_at(s: &str, pos: usize) -> (char, usize) {
     if b0 < 0x80 {
         return (b0 as char, pos + 1);
     }
-    if b0 < 0xE0 {
-        let cp = (((b0 & 0x1F) as u32) << 6) | ((bytes[pos + 1] & 0x3F) as u32);
-        return (char::from_u32(cp).unwrap(), pos + 2);
-    }
-    if b0 < 0xF0 {
-        let cp = (((b0 & 0x0F) as u32) << 12)
-            | (((bytes[pos + 1] & 0x3F) as u32) << 6)
-            | ((bytes[pos + 2] & 0x3F) as u32);
-        return (char::from_u32(cp).unwrap(), pos + 3);
-    }
-    let cp = (((b0 & 0x07) as u32) << 18)
-        | (((bytes[pos + 1] & 0x3F) as u32) << 12)
-        | (((bytes[pos + 2] & 0x3F) as u32) << 6)
-        | ((bytes[pos + 3] & 0x3F) as u32);
-    (char::from_u32(cp).unwrap(), pos + 4)
+    let ch = s[pos..].chars().next().unwrap_or('\u{FFFD}');
+    (ch, pos + ch.len_utf8())
 }
 
 /// Decodes the char ending at `pos` (must be a valid char boundary `> 0`).
@@ -306,11 +293,12 @@ pub fn prev_grapheme_boundary(s: &str, byte_idx: usize) -> Option<usize> {
     }
     let len = s.len();
     let clamped = if byte_idx > len { len } else { byte_idx };
-    let mut pos = if s.is_char_boundary(clamped) {
-        let (_, prev) = decode_char_before(s, clamped);
-        prev
+    let (next_ch, mut pos) = if s.is_char_boundary(clamped) {
+        decode_char_before(s, clamped)
     } else {
-        s.floor_char_boundary(clamped)
+        let p = s.floor_char_boundary(clamped);
+        let (ch, _) = decode_char_at(s, p);
+        (ch, p)
     };
 
     if pos == 0 {
@@ -325,21 +313,160 @@ pub fn prev_grapheme_boundary(s: &str, byte_idx: usize) -> Option<usize> {
         return Some(pos);
     }
 
-    while pos > 0 && !is_grapheme_boundary(s, pos) {
-        let (_, prev) = decode_char_before(s, pos);
-        pos = prev;
+    let mut next_prop = grapheme_prop(next_ch);
+    while pos > 0 {
+        let (prev_ch, prev_start) = decode_char_before(s, pos);
+        let prev_prop = grapheme_prop(prev_ch);
+        let prev_gcb = prev_prop & GCB_MASK;
+        let next_gcb = next_prop & GCB_MASK;
+
+        // GB3: CR × LF
+        if prev_gcb == GCB_CR && next_gcb == GCB_LF {
+            pos = prev_start;
+            next_prop = prev_prop;
+            continue;
+        }
+        // GB4: (Control | CR | LF) ÷
+        if prev_gcb == GCB_CONTROL || prev_gcb == GCB_CR || prev_gcb == GCB_LF {
+            return Some(pos);
+        }
+        // GB5: ÷ (Control | CR | LF)
+        if next_gcb == GCB_CONTROL || next_gcb == GCB_CR || next_gcb == GCB_LF {
+            return Some(pos);
+        }
+        // GB6: L × (L | V | LV | LVT)
+        if prev_gcb == GCB_L
+            && (next_gcb == GCB_L || next_gcb == GCB_V || next_gcb == GCB_LV || next_gcb == GCB_LVT)
+        {
+            pos = prev_start;
+            next_prop = prev_prop;
+            continue;
+        }
+        // GB7: (LV | V) × (V | T)
+        if (prev_gcb == GCB_LV || prev_gcb == GCB_V) && (next_gcb == GCB_V || next_gcb == GCB_T) {
+            pos = prev_start;
+            next_prop = prev_prop;
+            continue;
+        }
+        // GB8: (LVT | T) × T
+        if (prev_gcb == GCB_LVT || prev_gcb == GCB_T) && next_gcb == GCB_T {
+            pos = prev_start;
+            next_prop = prev_prop;
+            continue;
+        }
+        // GB9: × (Extend | ZWJ)
+        if next_gcb == GCB_EXTEND || next_gcb == GCB_ZWJ {
+            pos = prev_start;
+            next_prop = prev_prop;
+            continue;
+        }
+        // GB9a: × SpacingMark
+        if next_gcb == GCB_SPACING_MARK {
+            pos = prev_start;
+            next_prop = prev_prop;
+            continue;
+        }
+        // GB9b: Prepend ×
+        if prev_gcb == GCB_PREPEND {
+            pos = prev_start;
+            next_prop = prev_prop;
+            continue;
+        }
+        // GB9c: \p{InCB=Consonant} [\p{InCB=Extend} \p{InCB=Linker}]*
+        // \p{InCB=Linker} [\p{InCB=Extend} \p{InCB=Linker}]* ×
+        // \p{InCB=Consonant}
+        if (next_prop & INCB_MASK) == INCB_CONSONANT {
+            let prev_incb = prev_prop & INCB_MASK;
+            if prev_incb == INCB_LINKER || prev_incb == INCB_EXTEND {
+                let mut saw_linker = prev_incb == INCB_LINKER;
+                let mut p = prev_start;
+                let mut matched: Option<(usize, u8)> = None;
+                while p > 0 {
+                    let (c, c_start) = decode_char_before(s, p);
+                    let c_prop = grapheme_prop(c);
+                    let c_incb = c_prop & INCB_MASK;
+                    if c_incb == INCB_LINKER {
+                        saw_linker = true;
+                        p = c_start;
+                    } else if c_incb == INCB_EXTEND {
+                        p = c_start;
+                    } else if c_incb == INCB_CONSONANT {
+                        if saw_linker {
+                            matched = Some((c_start, c_prop));
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some((c_start, c_prop)) = matched {
+                    pos = c_start;
+                    next_prop = c_prop;
+                    continue;
+                }
+            }
+        }
+        // GB11: \p{Extended_Pictographic} Extend* ZWJ ×
+        // \p{Extended_Pictographic}
+        if prev_gcb == GCB_ZWJ && (next_prop & FLAG_EXT_PICT) != 0 {
+            let mut p = prev_start;
+            let mut matched: Option<(usize, u8)> = None;
+            while p > 0 {
+                let (c, c_start) = decode_char_before(s, p);
+                let c_prop = grapheme_prop(c);
+                if (c_prop & GCB_MASK) == GCB_EXTEND {
+                    p = c_start;
+                } else {
+                    if (c_prop & FLAG_EXT_PICT) != 0 {
+                        matched = Some((c_start, c_prop));
+                    }
+                    break;
+                }
+            }
+            if let Some((c_start, c_prop)) = matched {
+                pos = c_start;
+                next_prop = c_prop;
+                continue;
+            }
+        }
+        // GB12 / GB13: sot (RI RI)* RI × RI  and  [^RI] (RI RI)* RI × RI
+        if prev_gcb == GCB_RI && next_gcb == GCB_RI {
+            let mut ri_count: usize = 1;
+            let mut p = prev_start;
+            while p > 0 {
+                let (c, c_start) = decode_char_before(s, p);
+                if (grapheme_prop(c) & GCB_MASK) == GCB_RI {
+                    ri_count += 1;
+                    p = c_start;
+                } else {
+                    break;
+                }
+            }
+            if ri_count % 2 == 1 {
+                if ri_count > 1 {
+                    return Some(prev_start);
+                }
+                pos = prev_start;
+                next_prop = prev_prop;
+                continue;
+            }
+        }
+
+        // GB999: Any ÷ Any
+        return Some(pos);
     }
-    Some(pos)
+    Some(0)
 }
 
 /// An iterator over the extended grapheme clusters of a string slice.
 ///
 /// Created by [`graphemes`]. Supports both forward and reverse iteration.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Graphemes<'a> {
     s: &'a str,
     front: usize,
     back: usize,
+    back_ri_remaining: usize,
 }
 
 impl<'a> Iterator for Graphemes<'a> {
@@ -350,6 +477,7 @@ impl<'a> Iterator for Graphemes<'a> {
         if self.front >= self.back {
             return None;
         }
+        self.back_ri_remaining = 0;
         let start = self.front;
         let bytes = self.s.as_bytes();
         let b0 = bytes[start];
@@ -383,6 +511,42 @@ impl<'a> DoubleEndedIterator for Graphemes<'a> {
             return None;
         }
         let end = self.back;
+        if self.back_ri_remaining >= 4 {
+            let start = end - 8;
+            self.back = start;
+            self.back_ri_remaining -= 2;
+            return Some(&self.s[start..end]);
+        }
+        self.back_ri_remaining = 0;
+
+        if end - self.front >= 12 {
+            let (last_ch, last_start) = decode_char_before(self.s, end);
+            if (grapheme_prop(last_ch) & GCB_MASK) == GCB_RI {
+                let mut ri_count: usize = 1;
+                let mut p = last_start;
+                while p > self.front {
+                    let (c, c_start) = decode_char_before(self.s, p);
+                    if (grapheme_prop(c) & GCB_MASK) == GCB_RI {
+                        ri_count += 1;
+                        p = c_start;
+                    } else {
+                        break;
+                    }
+                }
+                if ri_count >= 3 {
+                    if ri_count % 2 == 1 {
+                        self.back = last_start;
+                        self.back_ri_remaining = ri_count - 1;
+                        return Some(&self.s[last_start..end]);
+                    }
+                    let (_, pair_start) = decode_char_before(self.s, last_start);
+                    self.back = pair_start;
+                    self.back_ri_remaining = ri_count - 2;
+                    return Some(&self.s[pair_start..end]);
+                }
+            }
+        }
+
         let start = prev_grapheme_boundary(self.s, end)?;
         let clamped = if start < self.front {
             self.front
@@ -399,7 +563,7 @@ impl<'a> DoubleEndedIterator for Graphemes<'a> {
 ///
 /// Created by [`grapheme_indices`]. Supports both forward and reverse
 /// iteration.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct GraphemeIndices<'a> {
     inner: Graphemes<'a>,
 }
@@ -439,6 +603,7 @@ pub fn graphemes(s: &str) -> Graphemes<'_> {
         s,
         front: 0,
         back: s.len(),
+        back_ri_remaining: 0,
     }
 }
 
@@ -456,5 +621,72 @@ pub fn graphemes(s: &str) -> Graphemes<'_> {
 pub fn grapheme_indices(s: &str) -> GraphemeIndices<'_> {
     GraphemeIndices {
         inner: graphemes(s),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_forward_matches_reverse(s: &str) {
+        let fwd: Vec<&str> = graphemes(s).collect();
+        let mut rev: Vec<&str> = graphemes(s).rev().collect();
+        rev.reverse();
+        assert_eq!(fwd, rev);
+
+        let fwd_idx: Vec<(usize, &str)> = grapheme_indices(s).collect();
+        let mut rev_idx: Vec<(usize, &str)> = grapheme_indices(s).rev().collect();
+        rev_idx.reverse();
+        assert_eq!(fwd_idx, rev_idx);
+    }
+
+    #[test]
+    fn reverse_and_prev_boundary_long_chains() {
+        // Long Regional Indicator runs (even, odd, and preceded by Prepend).
+        let flags_even = "🇨🇳".repeat(64);
+        assert_forward_matches_reverse(flags_even.as_str());
+        assert_eq!(graphemes(flags_even.as_str()).rev().count(), 64);
+
+        let mut flags_odd = "🇺🇸".repeat(32);
+        flags_odd.push('🇺');
+        assert_forward_matches_reverse(flags_odd.as_str());
+        assert_eq!(graphemes(flags_odd.as_str()).rev().count(), 33);
+
+        let mut prepend_flags = String::from("\u{0600}");
+        prepend_flags.push_str("🇨🇳🇺🇸🇯🇵");
+        assert_forward_matches_reverse(prepend_flags.as_str());
+
+        // Interleaved next() and next_back() on an RI run.
+        let mut it = graphemes("🇨🇳🇺🇸🇯🇵🇬🇧");
+        assert_eq!(it.next(), Some("🇨🇳"));
+        assert_eq!(it.next_back(), Some("🇬🇧"));
+        assert_eq!(it.next_back(), Some("🇯🇵"));
+        assert_eq!(it.next(), Some("🇺🇸"));
+        assert_eq!(it.next_back(), None);
+        assert_eq!(it.next(), None);
+
+        // Long ZWJ emoji chain with variation selectors.
+        let mut zwj = String::from("👩");
+        for _ in 0..32 {
+            zwj.push_str("\u{FE0F}\u{200D}❤");
+        }
+        assert_eq!(prev_grapheme_boundary(zwj.as_str(), zwj.len()), Some(0));
+        assert_forward_matches_reverse(zwj.as_str());
+
+        // Long Indic conjunct chain (Devanagari consonant + virama).
+        let mut indic = String::from("क");
+        for _ in 0..32 {
+            indic.push_str("\u{094D}\u{093C}ष");
+        }
+        assert_eq!(prev_grapheme_boundary(indic.as_str(), indic.len()), Some(0));
+        assert_forward_matches_reverse(indic.as_str());
+    }
+
+    #[test]
+    fn grapheme_iterators_derive_debug() {
+        let g = graphemes("hi");
+        let gi = grapheme_indices("hi");
+        assert!(format!("{:?}", g).contains("Graphemes"));
+        assert!(format!("{:?}", gi).contains("GraphemeIndices"));
     }
 }
