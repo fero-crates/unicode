@@ -1,5 +1,9 @@
 //! UAX #14 Unicode Line Breaking for editor soft-wrapping.
 //!
+//! Implements the rules of Unicode 17.0.0, with one addition: there is no break after the hyphens
+//! of a word like `--all`. South East Asian scripts that need a dictionary (Thai,
+//! Lao, Khmer, Myanmar) are not broken between words.
+//!
 //! Finds mandatory and allowed line break opportunities in UTF-8 text while
 //! respecting CRLF, Unicode line/paragraph separators, spaces, tabs, hyphens,
 //! non-breaking spaces, brackets, quotes, numeric sequences, identifiers/URLs,
@@ -20,10 +24,11 @@
 use crate::{
     grapheme::decode_char_at,
     tables::{
-        LATIN1_LB, LB_AL, LB_B2, LB_BA, LB_BB, LB_BK, LB_CL, LB_CM, LB_CP, LB_CR, LB_EM, LB_EX,
-        LB_GL, LB_H2, LB_H3, LB_HL, LB_HY, LB_ID, LB_IN, LB_IS, LB_JL, LB_JT, LB_JV, LB_LF, LB_NS,
-        LB_NU, LB_OP, LB_OP_EA, LB_PO, LB_PR, LB_QU, LB_QU_CL, LB_QU_OP, LB_RI, LB_SP, LB_SY,
-        LB_WJ, LB_ZW, LB_ZWJ, lb_class,
+        LATIN1_LB, LB_AK, LB_AL, LB_AP, LB_AS, LB_B2, LB_BA, LB_BB, LB_BK, LB_CB, LB_CL, LB_CM,
+        LB_CP, LB_CR, LB_DC, LB_EA, LB_EB, LB_EM, LB_EX, LB_GL, LB_H2, LB_H3, LB_HH, LB_HL, LB_HY,
+        LB_ID, LB_IN, LB_IS, LB_JL, LB_JT, LB_JV, LB_LF, LB_MASK, LB_NS, LB_NU, LB_OP, LB_PO,
+        LB_PR, LB_QU, LB_QU_CL, LB_QU_OP, LB_RI, LB_SP, LB_SY, LB_VF, LB_VI, LB_WJ, LB_XP, LB_ZW,
+        LB_ZWJ, lb_class,
     },
 };
 
@@ -37,6 +42,17 @@ pub enum BreakKind {
     Allowed,
 }
 
+/// Stands for "start of text" where a rule asks for the class before a character.
+const LB_SOT: u8 = 63;
+
+// How far a number has come (LB25).
+const NUM_NONE: u8 = 0;
+/// After `NU (SY | IS)*`.
+const NUM_OPEN: u8 = 1;
+/// After `NU (SY | IS)* (CL | CP)`.
+const NUM_CLOSED: u8 = 2;
+
+/// The class (with the `LB_EA` flag) of the character at `pos`, and where the next one starts.
 #[inline]
 fn next_lb_token(s: &str, pos: usize) -> (u8, usize) {
     let b = s.as_bytes()[pos];
@@ -59,17 +75,101 @@ fn is_cm_or_zwj(lb: u8) -> bool {
 
 #[inline]
 fn is_alpha(lb: u8) -> bool {
-    lb == LB_AL || lb == LB_HL
+    lb == LB_AL || lb == LB_HL || lb == LB_DC || lb == LB_XP
 }
 
 #[inline]
-fn is_open_punct(lb: u8) -> bool {
-    lb == LB_OP || lb == LB_OP_EA
+fn is_quote(lb: u8) -> bool {
+    lb == LB_QU || lb == LB_QU_OP || lb == LB_QU_CL
+}
+
+#[inline]
+fn is_hyphen(lb: u8) -> bool {
+    lb == LB_HY || lb == LB_HH
+}
+
+#[inline]
+fn is_emoji_or_ideograph(lb: u8) -> bool {
+    lb == LB_ID || lb == LB_EB || lb == LB_EM
 }
 
 #[inline]
 fn is_hangul(lb: u8) -> bool {
     lb == LB_JL || lb == LB_JV || lb == LB_JT || lb == LB_H2 || lb == LB_H3
+}
+
+/// `AK | [◌] | AS` of LB28a.
+#[inline]
+fn is_aksara(lb: u8) -> bool {
+    lb == LB_AK || lb == LB_AS || lb == LB_DC
+}
+
+/// The character before a break opportunity, with what the rules need to know about its context.
+#[derive(Clone, Copy, Debug)]
+struct Before {
+    /// Its class, after LB9 and LB10. Spaces after it are kept in `LineBreaks::saw_sp`.
+    lb: u8,
+    /// Whether it is East Asian.
+    ea: bool,
+    /// For a quotation mark: whether an East Asian character precedes it (LB19a).
+    ea_before: bool,
+    /// For `QU_OP`: whether it opens a quotation (LB15a).
+    opens: bool,
+    /// For a hyphen: whether it starts a word (LB20a). Unlike in UAX #14, a second hyphen does so
+    /// too: `--all` is one word.
+    starts_word: bool,
+    /// For a hyphen: whether it follows a Hebrew letter (LB21a).
+    after_hl: bool,
+    /// For `VI`: whether it follows an aksara (LB28a).
+    after_aksara: bool,
+    /// Position inside a number (`NUM_*`).
+    num: u8,
+}
+
+impl Before {
+    /// A character of class `lb` without context.
+    #[inline]
+    fn plain(lb: u8) -> Before {
+        Before {
+            lb,
+            ea: false,
+            ea_before: false,
+            opens: false,
+            starts_word: false,
+            after_hl: false,
+            after_aksara: false,
+            num: NUM_NONE,
+        }
+    }
+
+    /// `curr` (class and flag, never CM or ZWJ) follows `last`, which is a plain `LB_SP` when there
+    /// are spaces between the two.
+    #[inline]
+    fn new(last: &Before, curr: u8) -> Before {
+        let before = last.lb;
+        let lb = curr & LB_MASK;
+        Before {
+            lb,
+            ea: curr & LB_EA != 0,
+            ea_before: last.ea,
+            opens: lb == LB_QU_OP
+                && (matches!(before, LB_SOT | LB_OP | LB_GL | LB_SP | LB_ZW)
+                    || is_quote(before)
+                    || is_mandatory_starter(before)),
+            starts_word: is_hyphen(lb)
+                && (last.starts_word
+                    || matches!(before, LB_SOT | LB_SP | LB_ZW | LB_CB | LB_GL)
+                    || is_mandatory_starter(before)),
+            after_hl: before == LB_HL,
+            after_aksara: is_aksara(before),
+            num: match lb {
+                LB_NU => NUM_OPEN,
+                LB_SY | LB_IS if last.num == NUM_OPEN => NUM_OPEN,
+                LB_CL | LB_CP if last.num == NUM_OPEN => NUM_CLOSED,
+                _ => NUM_NONE,
+            },
+        }
+    }
 }
 
 /// An iterator yielding `(byte_offset, BreakKind)` line break opportunities
@@ -83,158 +183,126 @@ fn is_hangul(lb: u8) -> bool {
 pub struct LineBreaks<'a> {
     s: &'a str,
     pos: usize,
-    /// Effective line-break class before `pos` (after LB9 CM/ZWJ collapsing and
-    /// skipping intervening SP for rules like `OP SP* ×`).
-    prev_lb: u8,
-    /// Immediately preceding raw line-break class (tracks ZWJ for LB8a).
+    /// The last character before `pos` that is neither a space nor a combining mark (LB9).
+    prev: Before,
+    /// Class of the character immediately before `pos` (tracks ZWJ for LB8a).
     raw_prev_lb: u8,
-    /// Whether one or more `SP` occurred since `prev_lb`.
+    /// Whether one or more `SP` occurred since `prev`.
     saw_sp: bool,
     /// Consecutive `RI` count immediately before `pos` (for LB30a).
     ri_count: usize,
-    /// True if `prev_lb` is `CL`/`CP` that followed `NU` (for LB25 `(CL|CP) × (PR|PO)`).
-    close_after_nu: bool,
-    /// True if `prev_lb == LB_HY` occurred in a unary-sign position (e.g. `-5`).
-    unary_hy: bool,
     done: bool,
 }
 
 impl<'a> LineBreaks<'a> {
     fn new(s: &'a str) -> LineBreaks<'a> {
-        if s.is_empty() {
-            return LineBreaks {
-                s,
-                pos: 0,
-                prev_lb: LB_AL,
-                raw_prev_lb: LB_AL,
-                saw_sp: false,
-                ri_count: 0,
-                close_after_nu: false,
-                unary_hy: false,
-                done: true,
-            };
-        }
-        let (first_lb, next_pos) = next_lb_token(s, 0);
-        // LB10: Treat any remaining CM/ZWJ at start of text as AL.
-        let eff = if is_cm_or_zwj(first_lb) {
-            LB_AL
+        let (first, pos) = if s.is_empty() {
+            (LB_AL, 0)
         } else {
-            first_lb
+            next_lb_token(s, 0)
         };
-        LineBreaks {
+        let mut out = LineBreaks {
             s,
-            pos: next_pos,
-            prev_lb: eff,
-            raw_prev_lb: first_lb,
-            saw_sp: first_lb == LB_SP,
-            ri_count: if first_lb == LB_RI { 1 } else { 0 },
-            close_after_nu: false,
-            unary_hy: first_lb == LB_HY,
-            done: false,
-        }
+            pos,
+            prev: Before::plain(LB_SOT),
+            raw_prev_lb: LB_AL,
+            saw_sp: false,
+            ri_count: 0,
+            done: s.is_empty(),
+        };
+        out.advance(first);
+        out
     }
 
-    /// Evaluates UAX #14 rules between current state (before `self.pos`) and
-    /// incoming class `curr_raw`. Returns `Some(BreakKind)` if a break occurs
-    /// at `self.pos`, or `None` if no break occurs, and updates state to
-    /// incorporate `curr_raw`.
+    /// The class of the next character at or after `pos` that is not a combining mark, and where
+    /// the character after it starts; `None` at the end of the text.
+    #[inline]
+    fn peek(&self, mut pos: usize) -> Option<(u8, usize)> {
+        while pos < self.s.len() {
+            let (lb, next) = next_lb_token(self.s, pos);
+            if !is_cm_or_zwj(lb & LB_MASK) {
+                return Some((lb, next));
+            }
+            pos = next;
+        }
+        None
+    }
+
+    /// Evaluates UAX #14 rules between the current state and the incoming class `curr_raw`, whose
+    /// character ends at `self.pos`. Returns `Some(BreakKind)` if a break occurs before it, and
+    /// updates the state to incorporate it.
     #[inline]
     fn step(&mut self, curr_raw: u8) -> Option<BreakKind> {
-        let prev = self.prev_lb;
-        let raw_prev = self.raw_prev_lb;
+        let prev = self.prev.lb;
+        let raw = curr_raw & LB_MASK;
         let sp = self.saw_sp;
 
-        // LB4 / LB5: Mandatory breaks after BK, LF, and CR (except CR × LF).
-        if prev == LB_BK || prev == LB_LF {
-            self.reset_to(curr_raw);
-            return Some(BreakKind::Mandatory);
-        }
-        if prev == LB_CR {
-            if curr_raw == LB_LF {
-                // LB5: CR × LF
-                self.prev_lb = LB_LF;
-                self.raw_prev_lb = LB_LF;
-                self.saw_sp = false;
-                self.ri_count = 0;
-                self.close_after_nu = false;
-                self.unary_hy = false;
-                return None;
-            }
-            self.reset_to(curr_raw);
-            return Some(BreakKind::Mandatory);
+        // LB28, for the inside of words.
+        if prev == LB_AL && curr_raw == LB_AL && !sp && self.raw_prev_lb != LB_ZWJ {
+            self.prev.ea = false;
+            self.raw_prev_lb = LB_AL;
+            return None;
         }
 
-        // LB6: Do not break before hard line breaks (BK, CR, LF).
-        if is_mandatory_starter(curr_raw) {
-            self.reset_to(curr_raw);
-            return None;
+        // LB4 / LB5: Mandatory breaks after BK, LF, and CR (except CR × LF).
+        if is_mandatory_starter(prev) {
+            self.advance(curr_raw);
+            // LB5: CR × LF
+            return if prev == LB_CR && raw == LB_LF {
+                None
+            } else {
+                Some(BreakKind::Mandatory)
+            };
         }
 
         // LB7: Do not break before spaces or zero width space.
-        if curr_raw == LB_SP {
+        if raw == LB_SP {
             self.saw_sp = true;
             self.raw_prev_lb = LB_SP;
             self.ri_count = 0;
-            return None;
-        }
-        if curr_raw == LB_ZW {
-            self.prev_lb = LB_ZW;
-            self.raw_prev_lb = LB_ZW;
-            self.saw_sp = false;
-            self.ri_count = 0;
-            self.close_after_nu = false;
-            self.unary_hy = false;
-            return None;
-        }
-
-        // LB8: Break before any character following a zero-width space, even
-        // if one or more spaces intervene: ZW SP* ÷
-        if prev == LB_ZW {
-            self.reset_to(curr_raw);
-            return Some(BreakKind::Allowed);
-        }
-
-        // LB8a: Do not break after a zero width joiner: ZWJ ×
-        if raw_prev == LB_ZWJ {
-            // Keep base emoji/cluster intact without breaking.
-            if !is_cm_or_zwj(curr_raw) {
-                self.prev_lb = curr_raw;
-            }
-            self.raw_prev_lb = curr_raw;
-            self.saw_sp = false;
-            self.ri_count = if curr_raw == LB_RI { 1 } else { 0 };
-            self.close_after_nu = false;
-            self.unary_hy = false;
             return None;
         }
 
         // LB9: Do not break a combining character sequence:
         // treat `X (CM | ZWJ)*` as if it were `X`, where X != BK, CR, LF, SP,
         // ZW.
-        if is_cm_or_zwj(curr_raw) && !sp && prev != LB_SP && prev != LB_ZW {
-            self.raw_prev_lb = curr_raw;
+        if is_cm_or_zwj(raw) && !sp && prev != LB_ZW {
+            self.raw_prev_lb = raw;
             return None;
         }
 
-        // LB10: Any remaining CM or ZWJ (e.g. after SP) is treated as AL.
-        let curr = if is_cm_or_zwj(curr_raw) {
-            LB_AL
-        } else {
-            curr_raw
-        };
-
-        let allow_break = self.decide_break(prev, sp, curr);
-        self.advance_state(prev, sp, curr, curr_raw);
-
-        if allow_break {
+        // LB6: × (BK | CR | LF), LB7: × ZW
+        let allowed = !is_mandatory_starter(raw)
+            && raw != LB_ZW
+            // LB8: Break before any character following a zero-width space, even
+            // if one or more spaces intervene: ZW SP* ÷
+            && (prev == LB_ZW
+                // LB8a: Do not break after a zero width joiner: ZWJ ×
+                || self.raw_prev_lb != LB_ZWJ
+                    && self.decide_break(
+                        // LB10: Any remaining CM or ZWJ (e.g. after SP) is treated as AL.
+                        if is_cm_or_zwj(raw) { LB_AL } else { curr_raw },
+                    ));
+        if sp {
+            self.prev = Before::plain(LB_SP);
+        }
+        self.advance(curr_raw);
+        if allowed {
             Some(BreakKind::Allowed)
         } else {
             None
         }
     }
 
+    /// LB11 to LB31: whether a break is allowed before `curr_raw`, which ends at `self.pos`.
     #[inline]
-    fn decide_break(&self, prev: u8, sp: bool, curr: u8) -> bool {
+    fn decide_break(&self, curr_raw: u8) -> bool {
+        let curr = curr_raw & LB_MASK;
+        let curr_ea = curr_raw & LB_EA != 0;
+        let before = self.prev;
+        let prev = before.lb;
+        let sp = self.saw_sp;
+
         // LB11: × WJ, WJ ×
         if curr == LB_WJ || (!sp && prev == LB_WJ) {
             return false;
@@ -245,29 +313,47 @@ impl<'a> LineBreaks<'a> {
             return false;
         }
 
-        // LB12a: [^SP BA HY] × GL
-        if curr == LB_GL && !sp && prev != LB_SP && prev != LB_BA && prev != LB_HY {
+        // LB12a: [^SP BA HY HH] × GL
+        if curr == LB_GL && !sp && prev != LB_BA && !is_hyphen(prev) {
             return false;
         }
 
-        // LB13: × CL, × CP, × EX, × IS, × SY
-        if curr == LB_CL || curr == LB_CP || curr == LB_EX || curr == LB_IS || curr == LB_SY {
+        // LB13: × CL, × CP, × EX, × SY
+        if curr == LB_CL || curr == LB_CP || curr == LB_EX || curr == LB_SY {
             return false;
         }
 
         // LB14: OP SP* ×
-        if is_open_punct(prev) {
+        if prev == LB_OP {
             return false;
         }
 
-        // LB15a: Opening quotation (QU_OP) SP* ×
-        if prev == LB_QU_OP {
+        // LB15a: Opening quotation SP* ×
+        if prev == LB_QU_OP && before.opens {
             return false;
         }
 
-        // LB15b: × Closing quotation (QU_CL)
-        if curr == LB_QU_CL {
+        // LB15b: × Closing quotation, if it is followed by something that cannot start a word
+        if curr == LB_QU_CL
+            && self.peek(self.pos).is_none_or(|(next, _)| {
+                let next = next & LB_MASK;
+                is_quote(next)
+                    || is_mandatory_starter(next)
+                    || matches!(
+                        next,
+                        LB_SP | LB_GL | LB_WJ | LB_CL | LB_CP | LB_EX | LB_IS | LB_SY | LB_ZW
+                    )
+            })
+        {
             return false;
+        }
+
+        // LB15c: SP ÷ IS NU, LB15d: × IS
+        if curr == LB_IS {
+            return sp
+                && self
+                    .peek(self.pos)
+                    .is_some_and(|(next, _)| next & LB_MASK == LB_NU);
         }
 
         // LB16: (CL | CP) SP* × NS
@@ -285,13 +371,38 @@ impl<'a> LineBreaks<'a> {
             return true;
         }
 
-        // LB19: × QU, QU ×
-        if curr == LB_QU || prev == LB_QU {
+        // LB19: × QU and QU ×, except before an opening and after a closing quotation mark.
+        // LB19a: these two only keep out breaks when a neighbour is not East Asian.
+        if is_quote(curr)
+            && (curr != LB_QU_OP
+                || !before.ea
+                || self
+                    .peek(self.pos)
+                    .is_none_or(|(next, _)| next & LB_EA == 0))
+        {
+            return false;
+        }
+        if is_quote(prev) && (prev != LB_QU_CL || !curr_ea || !before.ea_before) {
             return false;
         }
 
-        // LB21: × BA, × HY, × NS, BB ×
-        if curr == LB_BA || curr == LB_HY || curr == LB_NS || prev == LB_BB {
+        // LB20: ÷ CB, CB ÷
+        if curr == LB_CB || prev == LB_CB {
+            return true;
+        }
+
+        // LB20a: Do not break after a hyphen that starts a word ("-l", "--all").
+        if before.starts_word && is_alpha(curr) {
+            return false;
+        }
+
+        // LB21: × BA, × HH, × HY, × NS, BB ×
+        if curr == LB_BA || is_hyphen(curr) || curr == LB_NS || prev == LB_BB {
+            return false;
+        }
+
+        // LB21a: HL (HY | HH) × [^HL]
+        if is_hyphen(prev) && before.after_hl && curr != LB_HL {
             return false;
         }
 
@@ -310,9 +421,9 @@ impl<'a> LineBreaks<'a> {
             return false;
         }
 
-        // LB23a: PR × (ID | EM), (ID | EM) × PO
-        if (prev == LB_PR && (curr == LB_ID || curr == LB_EM))
-            || ((prev == LB_ID || prev == LB_EM) && curr == LB_PO)
+        // LB23a: PR × (ID | EB | EM), (ID | EB | EM) × PO
+        if (prev == LB_PR && is_emoji_or_ideograph(curr))
+            || (is_emoji_or_ideograph(prev) && curr == LB_PO)
         {
             return false;
         }
@@ -326,24 +437,25 @@ impl<'a> LineBreaks<'a> {
 
         // LB25: Numbers — keep sequences like 1,234.56, $100.00, 50%, -5, 1/2
         // intact.
+        if before.num != NUM_NONE && (curr == LB_PR || curr == LB_PO) {
+            return false;
+        }
         if curr == LB_NU
-            && (prev == LB_NU
-                || prev == LB_PR
-                || prev == LB_PO
-                || prev == LB_IS
-                || prev == LB_SY
-                || (prev == LB_HY && self.unary_hy))
+            && (before.num == NUM_OPEN || matches!(prev, LB_PR | LB_PO | LB_HY | LB_IS))
         {
             return false;
         }
-        if prev == LB_NU && (curr == LB_PR || curr == LB_PO) {
-            return false;
-        }
-        if (prev == LB_PR || prev == LB_PO) && (curr == LB_OP || curr == LB_HY) {
-            return false;
-        }
-        if self.close_after_nu && (curr == LB_PR || curr == LB_PO) {
-            return false;
+        if (prev == LB_PR || prev == LB_PO) && curr == LB_OP {
+            // (PR | PO) × OP IS? NU
+            let mut next = self.peek(self.pos);
+            if let Some((lb, after)) = next {
+                if lb & LB_MASK == LB_IS {
+                    next = self.peek(after);
+                }
+            }
+            if next.is_some_and(|(lb, _)| lb & LB_MASK == LB_NU) {
+                return false;
+            }
         }
 
         // LB26: Do not break a Korean syllable.
@@ -367,6 +479,19 @@ impl<'a> LineBreaks<'a> {
             return false;
         }
 
+        // LB28a: Do not break inside the orthographic syllables of Brahmic scripts.
+        if (prev == LB_AP && is_aksara(curr))
+            || (is_aksara(prev) && (curr == LB_VF || curr == LB_VI))
+            || (prev == LB_VI && before.after_aksara && (curr == LB_AK || curr == LB_DC))
+            || (is_aksara(prev)
+                && is_aksara(curr)
+                && self
+                    .peek(self.pos)
+                    .is_some_and(|(next, _)| next & LB_MASK == LB_VF))
+        {
+            return false;
+        }
+
         // LB29: Do not break between numeric punctuation and alphabetics
         // ("e.g.", "foo.bar", "std::io").
         if prev == LB_IS && is_alpha(curr) {
@@ -375,11 +500,11 @@ impl<'a> LineBreaks<'a> {
 
         // LB30: Do not break between letters/numbers and narrow opening/closing
         // brackets (e.g. `foo(bar)`, `a[0]b`), while allowing breaks
-        // before East Asian OP (`OP_EA`).
-        if (is_alpha(prev) || prev == LB_NU) && curr == LB_OP {
+        // around East Asian brackets.
+        if (is_alpha(prev) || prev == LB_NU) && curr == LB_OP && !curr_ea {
             return false;
         }
-        if prev == LB_CP && (is_alpha(curr) || curr == LB_NU) {
+        if prev == LB_CP && !before.ea && (is_alpha(curr) || curr == LB_NU) {
             return false;
         }
 
@@ -390,7 +515,7 @@ impl<'a> LineBreaks<'a> {
 
         // LB30b: Do not break between an emoji base and an emoji modifier (skin
         // tone).
-        if (prev == LB_ID || prev == LB_AL) && curr == LB_EM {
+        if (prev == LB_EB || prev == LB_XP) && curr == LB_EM {
             return false;
         }
 
@@ -398,47 +523,23 @@ impl<'a> LineBreaks<'a> {
         true
     }
 
+    /// Makes `curr_raw` the last character.
     #[inline]
-    fn reset_to(&mut self, curr_raw: u8) {
-        // LB10: Treat any remaining CM/ZWJ at start of text or after a break
-        // as AL.
-        let eff = if is_cm_or_zwj(curr_raw) {
-            LB_AL
+    fn advance(&mut self, curr_raw: u8) {
+        let raw = curr_raw & LB_MASK;
+        // LB10: a CM or ZWJ without a base character is treated as AL.
+        let curr = if is_cm_or_zwj(raw) { LB_AL } else { curr_raw };
+        let before = self.prev.lb;
+        self.prev = Before::new(&self.prev, curr);
+        self.raw_prev_lb = raw;
+        self.saw_sp = raw == LB_SP;
+        self.ri_count = if raw != LB_RI {
+            0
+        } else if before == LB_RI {
+            self.ri_count + 1
         } else {
-            curr_raw
+            1
         };
-        self.prev_lb = eff;
-        self.raw_prev_lb = curr_raw;
-        self.saw_sp = curr_raw == LB_SP;
-        self.ri_count = if curr_raw == LB_RI { 1 } else { 0 };
-        self.close_after_nu = false;
-        self.unary_hy = curr_raw == LB_HY;
-    }
-
-    #[inline]
-    fn advance_state(&mut self, prev: u8, sp: bool, curr: u8, curr_raw: u8) {
-        self.close_after_nu = (curr == LB_CL || curr == LB_CP) && prev == LB_NU && !sp;
-        self.unary_hy = curr == LB_HY
-            && (sp
-                || is_open_punct(prev)
-                || prev == LB_QU
-                || prev == LB_QU_OP
-                || prev == LB_PR
-                || prev == LB_PO
-                || prev == LB_BA
-                || prev == LB_SP);
-        if curr == LB_RI {
-            if !sp && prev == LB_RI {
-                self.ri_count += 1;
-            } else {
-                self.ri_count = 1;
-            }
-        } else {
-            self.ri_count = 0;
-        }
-        self.prev_lb = curr;
-        self.raw_prev_lb = curr_raw;
-        self.saw_sp = false;
     }
 }
 

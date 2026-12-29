@@ -3,8 +3,9 @@
 //! Zero-dependency Unicode text utilities for editors, TUI cell grids, and
 //! terminal emulators.
 //!
-//! `unicode` provides three table-driven modules backed by compact Unicode
-//! 16.0.0 lookup tables with ASCII fast paths:
+//! `unicode` provides three table-driven modules backed by compact lookup
+//! tables (Unicode 16.0.0 for width and graphemes, 17.0.0 for line breaking)
+//! with ASCII fast paths:
 //!
 //! - [`width`]: monospace display column width for individual characters and grapheme-aware strings
 //!   (including CJK ambiguous-wide mode, ZWJ emoji sequences, regional-indicator flags, variation

@@ -53,9 +53,16 @@ fn decode_char_before(s: &str, pos: usize) -> (char, usize) {
 
 /// Evaluates whether a UAX #29 boundary exists between the char starting at
 /// `prev_start` (with precomputed `prev_prop`) and the char starting at
-/// `byte_idx` (with precomputed `next_prop`).
+/// `byte_idx` (with precomputed `next_prop`). `floor` is a known boundary at or before
+/// `prev_start` (`0` when none is known): regional indicators are counted from there.
 #[inline]
-fn is_boundary_between(s: &str, prev_start: usize, prev_prop: u8, next_prop: u8) -> bool {
+fn is_boundary_between(
+    s: &str,
+    floor: usize,
+    prev_start: usize,
+    prev_prop: u8,
+    next_prop: u8,
+) -> bool {
     let prev_gcb = prev_prop & GCB_MASK;
     let next_gcb = next_prop & GCB_MASK;
 
@@ -144,7 +151,7 @@ fn is_boundary_between(s: &str, prev_start: usize, prev_prop: u8, next_prop: u8)
     if prev_gcb == GCB_RI && next_gcb == GCB_RI {
         let mut ri_count: usize = 1;
         let mut p = prev_start;
-        while p > 0 {
+        while p > floor {
             let (c, c_start) = decode_char_before(s, p);
             if (grapheme_prop(c) & GCB_MASK) == GCB_RI {
                 ri_count += 1;
@@ -198,6 +205,7 @@ pub fn is_grapheme_boundary(s: &str, byte_idx: usize) -> bool {
     let (next_ch, _) = decode_char_at(s, byte_idx);
     is_boundary_between(
         s,
+        0,
         prev_start,
         grapheme_prop(prev_ch),
         grapheme_prop(next_ch),
@@ -218,7 +226,16 @@ pub fn is_grapheme_boundary(s: &str, byte_idx: usize) -> bool {
 /// assert_eq!(next_grapheme_boundary(s, 3), Some(s.len()));
 /// assert_eq!(next_grapheme_boundary(s, s.len()), None);
 /// ```
+///
+/// To walk over a text use [`graphemes`]: this function does not know whether
+/// `byte_idx` is itself a boundary, so in a run of flags it has to look at the
+/// whole run.
 pub fn next_grapheme_boundary(s: &str, byte_idx: usize) -> Option<usize> {
+    boundary_after(s, byte_idx, 0)
+}
+
+/// [`next_grapheme_boundary`] with a known boundary `floor <= byte_idx`.
+fn boundary_after(s: &str, byte_idx: usize, floor: usize) -> Option<usize> {
     let len = s.len();
     if byte_idx >= len {
         return None;
@@ -263,7 +280,7 @@ pub fn next_grapheme_boundary(s: &str, byte_idx: usize) -> Option<usize> {
     while pos < len {
         let (next_ch, next_pos) = decode_char_at(s, pos);
         let next_prop = grapheme_prop(next_ch);
-        if is_boundary_between(s, prev_start, prev_prop, next_prop) {
+        if is_boundary_between(s, floor, prev_start, prev_prop, next_prop) {
             return Some(pos);
         }
         prev_start = pos;
@@ -497,7 +514,7 @@ impl<'a> Iterator for Graphemes<'a> {
                 return Some(&self.s[start..end]);
             }
         }
-        let end = next_grapheme_boundary(self.s, start)?;
+        let end = boundary_after(self.s, start, start)?;
         let clamped = if end > self.back { self.back } else { end };
         self.front = clamped;
         Some(&self.s[start..clamped])
@@ -680,6 +697,14 @@ mod tests {
         }
         assert_eq!(prev_grapheme_boundary(indic.as_str(), indic.len()), Some(0));
         assert_forward_matches_reverse(indic.as_str());
+    }
+
+    #[test]
+    fn long_flag_runs_take_linear_time() {
+        // Quadratic code needs minutes for this.
+        let flags = "🇨🇳".repeat(200_000);
+        assert_eq!(graphemes(flags.as_str()).count(), 200_000);
+        assert_eq!(graphemes(flags.as_str()).rev().count(), 200_000);
     }
 
     #[test]
